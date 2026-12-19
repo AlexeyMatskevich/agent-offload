@@ -11,11 +11,8 @@ item carries a quote `file:line — "fragment"`, and each quote is checked
 against the file before the agent sees it, so the agent can rely on verified pointers instead of trusting the small
 model's summary.
 
-Only two jobs are delegated, because reviewing real agent sessions showed that
-they are worth it: running checks while keeping their logs, and multi-step
-code search. Summaries of reviews, diffs or specifications are not offered: a
-small model retells them with losses, and the agent needs the verbatim text
-there anyway.
+Only two jobs are delegated: running checks while keeping their logs, and
+multi-step code search.
 
 ## Contents
 
@@ -434,8 +431,6 @@ BIN="$PWD/scripts/bin" bash scripts/tests/test-bwait.sh
 BIN="$PWD/scripts/bin" bash scripts/tests/test-rgs.sh
 nix build .#agent-offload .#agent-offload-scripts  # also runs the tests above
 ```
-
-Agent-facing strings are English; code comments are in Russian.
 
 ## License
 

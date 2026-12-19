@@ -6,13 +6,11 @@ the agent when to hand reading to the local model (`qwen_digest`,
 instead of commands whose output floods the context.
 
 The MCP server already sends the rules for its own tools in its `instructions`,
-so for Claude Code the qwen section is optional. Codex recommends that the
-first 512 characters of a server's instructions stand on their own, and with
-tool search the qwen tools may not be visible until searched for, so for Codex
-the qwen section in `AGENTS.md` matters.
+so for Claude Code the qwen section is optional. In Codex, with tool search the
+qwen tools may not be visible until searched for, so for Codex the qwen section
+in `AGENTS.md` matters.
 
-Take only the sections for tools you have installed. Thresholds such as
-~300 lines are rules of thumb, not measurements.
+Take only the sections for tools you have installed.
 
 ## `~/.claude/CLAUDE.md`
 
