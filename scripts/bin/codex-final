@@ -1,0 +1,123 @@
+#!/usr/bin/env node
+// codex-final — extract Codex's final answer from a `codex exec` log into a file and print only its outline.
+//
+//   codex-final LOG [--out FILE] [--strip PREFIX]...    write the answer to a file, print a summary and the outline
+//   codex-final LOG -q                                 same without the outline (when you will read the whole file anyway)
+//   codex-final FILE --part N                          print outline section N (from a LOG or a ready .final.md)
+//
+// LOG: text output of `codex exec ... > log 2>&1` (the answer lies between the last `codex` line
+// and the `tokens used` line), JSONL from `codex exec --json` (text of the last item.completed
+// of type agent_message), or a file from `-o/--output-last-message` (taken whole).
+// --strip removes the working-copy absolute prefix from links (e.g. /tmp/worktree/).
+// Exit code: 0 — answer found and the run completed; 2 — answer found but the run did not finish
+// (no `tokens used` / turn.completed): the answer may be intermediate; 1 — no answer.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+
+const args = process.argv.slice(2);
+let src = null, out = null, part = null, quiet = false; const strip = [];
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === '--out' || a === '-o') out = args[++i];
+  else if (a === '--part') part = Number(args[++i]);
+  else if (a === '--strip') strip.push(args[++i]);
+  else if (a === '-q' || a === '--quiet') quiet = true;
+  else if (a === '-h' || a === '--help') { console.log(fs.readFileSync(__filename, 'utf8').split("\n").slice(1, 13).map(l => l.replace(/^\/\/ ?/, '')).join('\n')); process.exit(0); }
+  else if (!src) src = a;
+  else { console.error('codex-final: unexpected argument: ' + a); process.exit(64); }
+}
+if (!src) { console.error('usage: codex-final LOG [--out FILE] [--strip PREFIX] [-q] | codex-final FILE --part N'); process.exit(64); }
+let raw;
+try { raw = fs.readFileSync(src, 'utf8'); } catch (e) { console.error(`codex-final: cannot read ${src}: ${e.code || e.message}`); process.exit(1); }
+if (part != null && !(Number.isInteger(part) && part > 0)) { console.error('codex-final: --part expects a section number (1, 2, …)'); process.exit(64); }
+
+function fromJsonl(text) {
+  let last = null, started = 0, completed = 0, usage = null, failed = null, lastDone = false;
+  for (const l of text.split('\n')) {
+    if (!l.startsWith('{')) continue;
+    let o; try { o = JSON.parse(l); } catch { continue; }
+    if (o.type === 'turn.started') { started++; lastDone = false; failed = null; }
+    else if (o.type === 'turn.completed') { completed++; usage = o.usage; lastDone = true; }
+    else if (o.type === 'turn.failed' || o.type === 'error') failed = JSON.stringify(o.error ?? o.message ?? o).slice(0, 300);
+    else if (o.type === 'item.completed' && o.item?.type === 'agent_message') { last = o.item.text; }
+  }
+  const complete = lastDone && !failed;
+  const tokens = usage ? `in ${usage.input_tokens} (cached ${usage.cached_input_tokens}), out ${usage.output_tokens}` : null;
+  return { kind: 'jsonl', text: last, complete, tokens, note: failed ? 'error: ' + failed : (complete ? null : `last turn not completed (turns started ${started}, completed ${completed}): the answer is intermediate`) };
+}
+
+function fromText(text) {
+  const L = text.split('\n');
+  let tok = -1;
+  for (let i = L.length - 1; i >= 0; i--) if (L[i] === 'tokens used') { tok = i; break; }
+  const end = tok >= 0 ? tok : L.length;
+  let start = -1;
+  for (let i = end - 1; i >= 0; i--) if (L[i] === 'codex') { start = i; break; }
+  if (start < 0 && (tok >= 0 || /^OpenAI Codex v|^session id: /m.test(text))) {
+    // Лог codex exec без единого сообщения агента: прогон оборвался раньше ответа.
+    return { kind: 'text', text: null, complete: false, tokens: null, note: null };
+  }
+  if (start < 0) {
+    // Нет маркеров: это уже файл от -o (или чужой текст) — берём целиком.
+    return { kind: 'plain', text: text.replace(/\n+$/, ''), complete: true, tokens: null, note: null };
+  }
+  const body = L.slice(start + 1, end).join('\n').replace(/\n+$/, '');
+  const tokens = tok >= 0 ? (L[tok + 1] || '').trim() : null;
+  let note = tok >= 0 ? null : 'no `tokens used` line: the run was cut off, this is the last intermediate message';
+  if (tok >= 0) {
+    // В stdout+stderr ответ печатается второй раз после счётчика токенов (это stdout).
+    const tail = L.slice(tok + 2).join('\n').trim();
+    if (tail && tail !== body.trim()) note = 'text after `tokens used` differs from the answer: check the log by hand';
+  }
+  return { kind: 'text', text: body, complete: tok >= 0, tokens, note };
+}
+
+function outline(text) {
+  const L = text.split('\n'); const items = [];
+  L.forEach((l, i) => {
+    let m;
+    if ((m = l.match(/^(#{1,6})\s+(.*)/))) items.push({ line: i + 1, level: m[1].length, title: m[2] });
+    else if ((m = l.match(/^(\d+)[.)]\s+(\S.*)/))) items.push({ line: i + 1, level: 7, title: m[1] + '. ' + m[2] });
+  });
+  items.forEach((it, k) => {
+    const next = items.slice(k + 1).find(n => n.level <= it.level);
+    it.endLine = next ? next.line - 1 : L.length;
+  });
+  return items;
+}
+
+const already = /\.final\.md$/.test(src);
+const res = already ? { kind: 'final', text: raw.replace(/\n+$/, ''), complete: true, tokens: null, note: null }
+  : (raw.trimStart().startsWith('{') ? fromJsonl(raw) : fromText(raw));
+if (res.text == null || res.text === '') { console.error(`codex-final: no agent answer in ${src}`); process.exit(1); }
+let text = res.text;
+for (const p of strip) text = text.split('(' + p.replace(/\/?$/, '/')).join('(').split(p.replace(/\/?$/, '/')).join('');
+const items = outline(text);
+
+if (part != null) {
+  const it = items[part - 1];
+  if (!it) { console.error(`codex-final: no section ${part}; there are ${items.length}`); process.exit(1); }
+  process.stdout.write(text.split('\n').slice(it.line - 1, it.endLine).join('\n') + '\n');
+  process.exit(0);
+}
+
+if (!already) {
+  out ??= src.replace(/\.(md|txt|log|jsonl|out)$/, '') + '.final.md';
+  if (path.resolve(out) === path.resolve(src)) out = src + '.final.md';
+  fs.writeFileSync(out, text + '\n');
+}
+const bytes = Buffer.byteLength(text, 'utf8');
+const cut = s => (s.length > 110 ? s.slice(0, 107) + '…' : s);
+console.log(`answer: ${already ? src : out}`);
+console.log(`source: ${res.kind}; ${text.length} chars, ${bytes} bytes, ${text.split('\n').length} lines` + (res.tokens ? `; tokens: ${res.tokens}` : ''));
+console.log(bytes <= 64 * 1024 ? 'size: fits in one send_message (≤ 64 KiB)' : `size: over 64 KiB, send_message needs ${Math.ceil(bytes / 60000)} parts`);
+if (res.note) console.log('WARNING: ' + res.note);
+const first = text.split('\n').find(l => l.trim());
+console.log('first line: ' + cut(first.trim()));
+if (quiet) process.exit(res.complete ? 0 : 2);
+console.log(`outline (${items.length}; whole section: codex-final ${already ? src : out} --part N):`);
+const MAX = 60;
+items.slice(0, MAX).forEach((it, k) => console.log(`${String(k + 1).padStart(3)}  lines ${it.line}-${it.endLine}  ${it.level <= 6 ? '#'.repeat(it.level) + ' ' : '  '}${cut(it.title)}`));
+if (items.length > MAX) console.log(`  … ${items.length - MAX} more`);
+process.exit(res.complete ? 0 : 2);

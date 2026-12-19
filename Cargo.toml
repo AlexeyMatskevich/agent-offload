@@ -1,0 +1,24 @@
+[package]
+name = "agent-offload"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Offload log digests and code search from coding agents to a local OpenAI-compatible model (CLI + MCP server)"
+license = "MIT"
+
+# serde_json и regex — от авторов экосистемы (serde, rust-lang/regex); cap-std и
+# cap-fs-ext (Bytecode Alliance) — доступ к файлам только внутри открытых каталогов.
+# rustix (Bytecode Alliance, уже есть в дереве через cap-std) — сигналы группе процессов qrun.
+# HTTP к серверу модели — свой, на std::net: только локальный адрес и прокси песочницы.
+[dependencies]
+serde_json = "1"
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
+cap-std = "3"
+cap-fs-ext = "3"
+rustix = { version = "1", features = ["process"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

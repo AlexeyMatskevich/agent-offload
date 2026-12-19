@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# refdigest-check — check whether a digest of reference files is fresh, without an LLM.
+#
+#   refdigest-check [--diff N] DIGEST.md     check; with --diff N, show up to N lines of what changed in the sources
+#   refdigest-check --stamp DIGEST.md        rewrite the source: lines with current hashes (after editing the digest)
+#
+# The digest header holds one line per source (path relative to the root of the git repository
+# that contains the digest; outside git, relative to the digest's directory; spaces in the path are allowed):
+#   <!-- source: docs/reference/rules.md sha256=<hex> blob=<git blob id> -->
+# blob is needed only for --diff: it is used to fetch the old text from .git (read-only).
+#
+# Output: one line per source — FRESH, STALE or MISSING, then a summary.
+# Exit code: 0 — digest is fresh; 1 — outdated (read the sources, do not use the digest);
+#            2 — error (no file, no source: lines, bad arguments).
+set -u
+usage() { sed -n '2,14p' "$0"; }
+mode=check; ndiff=0; arg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stamp) mode=stamp; shift ;;
+    --diff) ndiff="${2:-}"; [ $# -ge 2 ] && shift 2 || shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; [ $# -gt 0 ] && { arg="$1"; shift; } ;;
+    -*) echo "refdigest-check: unknown flag $1" >&2; exit 2 ;;
+    *) [ -z "$arg" ] || { echo "refdigest-check: exactly one digest file is expected" >&2; exit 2; }; arg="$1"; shift ;;
+  esac
+done
+case "$ndiff" in ''|*[!0-9]*) echo "refdigest-check: --diff expects a number of lines" >&2; exit 2 ;; esac
+[ -n "$arg" ] || { usage >&2; exit 2; }
+dg=$(realpath -e -- "$arg" 2>/dev/null) && [ -f "$dg" ] || { echo "refdigest-check: no such file: $arg" >&2; exit 2; }
+ddir=$(dirname -- "$dg")
+root=$(git -C "$ddir" rev-parse --show-toplevel 2>/dev/null) || root="$ddir"
+ingit=0; git -C "$root" rev-parse --git-dir >/dev/null 2>&1 && ingit=1
+
+# Путь источника из строки шапки (терпит CRLF и пробелы в пути).
+srcpath() { printf '%s\n' "$1" | sed -n 's/\r$//; s/^<!-- source: \(.*[^ ]\) sha256=[0-9a-f]*\( blob=[0-9a-f]*\)\{0,1\} *-->$/\1/p'; }
+
+n=0
+while IFS= read -r line || [ -n "$line" ]; do [ -n "$(srcpath "$line")" ] && n=$((n+1)); done < "$dg"
+[ "$n" -gt 0 ] || { echo "refdigest-check: $arg has no '<!-- source: PATH sha256=… -->' lines" >&2; exit 2; }
+
+if [ "$mode" = stamp ]; then
+  tmp=$(mktemp "${TMPDIR:-/tmp}/refdigest.XXXXXX") || exit 2
+  while IFS= read -r line || [ -n "$line" ]; do
+    p=$(srcpath "$line")
+    if [ -n "$p" ]; then
+      [ -f "$root/$p" ] || { echo "refdigest-check: source not found: $p" >&2; rm -f -- "$tmp"; exit 2; }
+      s=$(sha256sum -- "$root/$p" | cut -d' ' -f1)
+      b=""
+      if [ $ingit = 1 ]; then
+        bl=$(git -C "$root" hash-object -- "$p"); b=" blob=$bl"
+        git -C "$root" cat-file -e "$bl" 2>/dev/null || echo "WARN: $p is not committed in its current form: --diff will not find its old text (commit it, then --stamp again)" >&2
+      fi
+      printf '<!-- source: %s sha256=%s%s -->\n' "$p" "$s" "$b"
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$dg" > "$tmp"
+  cat -- "$tmp" > "$dg" && rm -f -- "$tmp"
+  echo "STAMPED $n source(s) in $arg"
+  exit 0
+fi
+
+stale=0
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%$'\r'}
+  p=$(srcpath "$line"); [ -n "$p" ] || continue
+  want=$(printf '%s\n' "$line" | sed -n 's/.* sha256=\([0-9a-f]*\).*/\1/p')
+  blob=$(printf '%s\n' "$line" | sed -n 's/.* blob=\([0-9a-f]*\).*/\1/p')
+  if [ ! -f "$root/$p" ]; then echo "MISSING $p"; stale=1; continue; fi
+  have=$(sha256sum -- "$root/$p" | cut -d' ' -f1)
+  if [ "$have" = "$want" ]; then echo "FRESH   $p"; continue; fi
+  stale=1; echo "STALE   $p"
+  if [ "$ndiff" -gt 0 ]; then
+    if [ -n "$blob" ] && [ $ingit = 1 ] && git -C "$root" cat-file -e "$blob" 2>/dev/null; then
+      git -C "$root" cat-file -p "$blob" | diff -u --label "$p@digest" --label "$p@now" - "$root/$p" | head -n "$ndiff"
+    else
+      echo "        (old text is not in .git: reread the whole source)"
+    fi
+  fi
+done < "$dg"
+if [ $stale = 0 ]; then echo "OK: digest is fresh"; exit 0; fi
+echo "OUTDATED: read STALE and MISSING sources in full, do not use the digest; a strong model (not Qwen) updates it, then: refdigest-check --stamp $arg"
+exit 1

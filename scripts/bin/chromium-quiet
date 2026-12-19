@@ -1,0 +1,28 @@
+#!/usr/bin/env -S awk -f
+# chromium-quiet — compress Chromium/Electron internal stderr noise (Obsidian, Electron apps, headless Chrome).
+#   cmd 2>&1 | chromium-quiet               lines like [pid:tid/time:ERROR:file.cc(:N)] … become a counter
+#   cmd 2>&1 | CQ_UNIQUE=1 chromium-quiet   same, but each distinct message is printed once (without pid and time)
+# FATAL and anything that does not look like a Chromium log line pass through unchanged. ANGLE echo
+# ("ERR: Display.cpp…") and "Fontconfig error: No writable cache directories" count as noise. One summary line at the end.
+BEGIN { uniq = ENVIRON["CQ_UNIQUE"] != "" }
+{
+  line = $0
+  # [pid:MMDD/HHMMSS.us:LEVEL:path/file.cc:N] (Electron) или [pid:tid:MMDD/…:LEVEL:file.cc(N)] (Chromium)
+  if (match(line, /^\[[0-9]+(:[0-9]+)?:[0-9]+\/[0-9.]+:(INFO|WARNING|ERROR|VERBOSE[0-9]*):[^\]]*\] /)) {
+    hlen = RLENGTH; hdr = substr(line, 2, hlen - 3)
+    match(hdr, /:(INFO|WARNING|ERROR|VERBOSE[0-9]*):/); lvl = substr(hdr, RSTART + 1, RLENGTH - 2)
+    file = substr(hdr, RSTART + RLENGTH); sub(/(:[0-9]+|\([0-9]+\))$/, "", file); sub(/.*\//, "", file)
+    msg = substr(line, hlen + 1)
+    cnt[lvl]++; files[file]++; total++
+    if (uniq) { key = lvl ":" file ": " msg; gsub(/[0-9]+/, "N", key); if (!(key in seen)) { seen[key] = 1; print "[chromium] " lvl " " file ": " msg } }
+    next
+  }
+  if (line ~ /^ERR: Display\.cpp:[0-9]+ \(initialize\)/ || line == "Fontconfig error: No writable cache directories") { total++; cnt["echo"]++; next }
+  print line
+}
+END {
+  if (!total) exit
+  s = ""; for (l in cnt) s = s (s ? ", " : "") l " " cnt[l]
+  f = ""; k = 0; for (x in files) if (k++ < 6) f = f (f ? ", " : "") x " " files[x]
+  printf "[chromium-quiet] hidden lines: %d (%s); files: %s%s. FATAL is never hidden; unique messages: CQ_UNIQUE=1\n", total, s, f, (k > 6 ? ", …" : "")
+}

@@ -1,0 +1,283 @@
+#!/usr/bin/env node
+// docsync — offline helper for the Claude Docs <-> local markdown loop.
+// It never calls MCP (a shell script cannot). It reads what the agent's own Docs
+// calls already left in the session transcript (.jsonl) and in tool-results/ files,
+// so the agent does not have to re-read base64, acks or outlines into its context.
+//
+//   docsync scan    [--session F]...                     one line per doc: name, ids, last export rev, last known rev
+//   docsync decode  --out DIR [--map 'DOC_NAME|DOC_ID|TAB_ID=file.md,...'] [--session F]...
+//                                                        newest markdown export of each doc -> DIR; prints updated|same
+//   docsync ids     --node NODE_ID [--keep 2] [--session F]...
+//                                                        top-level block ids to delete before a full-tab replace: from the
+//                                                        newest complete outline read (all pages) minus the first --keep
+//                                                        blocks (title, byline), or from the ack of a later full-tab blob
+//                                                        replace anchored on that same kept block. Exit 1 when unsure
+//                                                        (partial replace, incomplete outline, later updates): do one
+//                                                        outline read of every page instead. Exit 2: no calls on the node.
+//   docsync check   LOCAL.md EXPORT.md [LOCAL2 EXPORT2 ...]
+//                                                        ok/fail per pair, ignoring the title+byline header
+//
+// It only reads local Claude Code transcripts (~/.claude/projects/...) and writes only --out; nothing is sent anywhere.
+// Default session: newest *.jsonl in ~/.claude/projects/<cwd slug>/. --session FILE (repeatable) pins it;
+// --session all reads every session of the project, oldest first (use it in a new session: ids and revs carry over).
+// Docs tools are found by name (mcp__<server>__export|update|read|batch|create|guide|query) and by their
+// {"verdict": ...} replies. To pin the server, pass --server mcp__<server>__ or set DOCSYNC_SERVER.
+// Output is short by design: one line per doc, details only on failure.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const DOCS_TOOL = /^mcp__(.+)__(export|update|read|batch|create|guide|query)$/;
+
+// Optional pinned server prefix, normalised to 'mcp__<server>__'.
+function serverPrefix() {
+  let s = (typeof args !== 'undefined' && args.server) || process.env.DOCSYNC_SERVER || '';
+  if (!s) return null;
+  if (!s.startsWith('mcp__')) s = 'mcp__' + s;
+  if (!s.endsWith('__')) s += '__';
+  return s;
+}
+
+function die(msg) { console.error('docsync: ' + msg); process.exit(2); }
+
+function parseArgs(argv) {
+  const o = { _: [], session: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--session') o.session.push(argv[++i]);
+    else if (a.startsWith('--')) o[a.slice(2)] = argv[++i];
+    else o._.push(a);
+  }
+  return o;
+}
+
+// Sessions of the project of the current directory, oldest first (by mtime).
+function projectSessions() {
+  const slug = process.cwd().replace(/[^A-Za-z0-9]/g, '-');
+  const dir = path.join(os.homedir(), '.claude', 'projects', slug);
+  if (!fs.existsSync(dir)) die(`no transcript dir ${dir}; pass --session FILE`);
+  const files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'))
+    .map(f => path.join(dir, f)).sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs);
+  if (!files.length) die(`no .jsonl in ${dir}; pass --session FILE`);
+  return files;
+}
+
+// First JSON object starting at '{"verdict"' — brace matching that respects strings.
+function firstJson(text) {
+  const i = text.indexOf('{"verdict"');
+  if (i < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let j = i; j < text.length; j++) {
+    const c = text[j];
+    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) { try { return JSON.parse(text.slice(i, j + 1)); } catch { return null; } }
+  }
+  return null;
+}
+
+function resultText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(x => (x && x.type === 'text' ? x.text : '')).join('');
+  return '';
+}
+
+// Large results are replaced by a stub naming a tool-results file; read that file instead.
+function resolvePersisted(text) {
+  const m = text.match(/(?:saved to|Full output saved to:?)\s+(\/\S+?\.(?:txt|json))/);
+  if (!m || !fs.existsSync(m[1])) return text;
+  let s = fs.readFileSync(m[1], 'utf8');
+  if (s.trimStart().startsWith('[')) { try { s = resultText(JSON.parse(s)); } catch { /* keep raw */ } }
+  return s;
+}
+
+// Every Docs call of the session, in order: {n, tool, input, json, ts}
+function loadCalls(sessions) {
+  const calls = []; let seq = 0; // seq orders calls across several session files
+  const pinned = serverPrefix();
+  for (const f of sessions) {
+    const uses = new Map(); const done = new Set(); let n = 0;
+    if (!f || !fs.existsSync(f) || !fs.statSync(f).isFile()) die(`no such session file: ${f}`);
+    for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
+      if (!line) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      const c = o.message && o.message.content;
+      if (!Array.isArray(c)) continue;
+      for (const b of c) {
+        if (b.type === 'tool_use') { n++; if (!uses.has(b.id)) uses.set(b.id, { n, name: b.name, input: b.input, ts: o.timestamp }); }
+        else if (b.type === 'tool_result') {
+          const u = uses.get(b.tool_use_id);
+          const m = u && DOCS_TOOL.exec(u.name);
+          if (!m || done.has(b.tool_use_id) || (pinned && !u.name.startsWith(pinned))) continue;
+          done.add(b.tool_use_id); // api-request-blob duplicates share the id
+          const text = resolvePersisted(resultText(b.content));
+          const json = firstJson(text);
+          // Without a pinned server, a call counts only if its reply is a Docs reply ({"verdict": ...}).
+          if (!pinned && !json) continue;
+          calls.push({ seq: seq++, file: f, n: u.n, ts: u.ts, tool: m[2], input: u.input || {}, json });
+        }
+      }
+    }
+  }
+  return calls;
+}
+
+const alias = new Map(); // frame.slug (UUID) -> id used in the read, so both spellings are one doc
+const docId = c => { const id = (c.input.container && c.input.container.id) || (c.input.ref && c.input.ref.object === 'project' && c.input.ref.id) || null; return alias.get(id) || id; };
+const revOf = j => j && (j.rev ?? (j.data && j.data.rev));
+
+function scan(calls) {
+  const docs = new Map();
+  for (const c of calls) { const s = c.json && c.json.frame && c.json.frame.slug; const id = docId(c); if (s && id && s !== id) alias.set(s, id); }
+  const get = id => { if (!docs.has(id)) docs.set(id, { id, name: '', tab: '', node: '', exportRev: null, exportN: null, lastRev: null, lastTool: '', lastN: null }); return docs.get(id); };
+  for (const c of calls) {
+    const id = docId(c); if (!id || !c.json || c.json.verdict !== 'allow') continue;
+    const d = get(id);
+    if (c.tool === 'read' && c.input.ref && c.input.ref.object === 'project' && c.json.value) {
+      d.name = c.json.value.name || d.name;
+      const f = (c.json.files || [])[0]; if (f) { d.tab = f.id; d.node = f.content && f.content.id || d.node; }
+    }
+    if (c.input.ref && c.input.ref.object === 'node') d.node = d.node || c.input.ref.id;
+    if (c.tool === 'export') { d.exportRev = revOf(c.json); d.exportN = c.n; d.tab = c.input.file || d.tab; if (!d.name && c.json.data) d.name = c.json.data.name.replace(/\.md$/, ''); }
+    const r = revOf(c.json);
+    if (r != null && (c.tool === 'update' || c.tool === 'read' || c.tool === 'export')) { d.lastRev = r; d.lastTool = c.tool; d.lastN = c.n; }
+  }
+  for (const d of docs.values()) {
+    const stale = d.exportRev != null && d.lastRev != null && d.lastRev > d.exportRev ? ' export-older-than-last-seen' : '';
+    console.log(`${d.name || '?'}\tdoc=${d.id}\ttab=${d.tab || '?'}\tnode=${d.node || '?'}\texportRev=${d.exportRev ?? '-'}\tlastRev=${d.lastRev ?? '-'}(${d.lastTool}#${d.lastN ?? '-'})${stale}`);
+  }
+}
+
+function decode(calls, out, mapArg) {
+  if (!out) die('decode needs --out DIR');
+  fs.mkdirSync(out, { recursive: true });
+  const map = Object.fromEntries((mapArg || '').split(',').filter(Boolean).map(p => { const i = p.lastIndexOf('='); return [p.slice(0, i).trim(), p.slice(i + 1).trim()]; }));
+  const newest = new Map();
+  for (const c of calls) { const s = c.json && c.json.frame && c.json.frame.slug; const id = docId(c); if (s && id && s !== id) alias.set(s, id); }
+  const docName = new Map(); // the doc read gives the doc's own name; export's data.name is the tab's first heading
+  for (const c of calls) if (c.tool === 'read' && c.input.ref && c.input.ref.object === 'project' && c.json && c.json.value && c.json.value.name) docName.set(docId(c), c.json.value.name);
+  for (const c of calls) {
+    if (c.tool !== 'export' || !c.json || c.json.verdict !== 'allow' || !c.json.data || !c.json.data.bytes_b64) continue;
+    if ((c.input.format || c.json.data.format) !== 'markdown') continue;
+    newest.set(docId(c) + ':' + c.input.file, c); // later calls overwrite earlier ones
+  }
+  let fail = 0;
+  for (const c of newest.values()) {
+    const d = c.json.data;
+    const head = String(d.name || '').replace(/\.md$/, '');
+    const base = docName.get(docId(c)) || head || String(c.input.file);
+    const target = path.join(out, map[base] || map[head] || map[docId(c)] || map[c.input.file] || (base.replace(/[\/\\]/g, '_') + '.md'));
+    let buf;
+    try { buf = Buffer.from(d.bytes_b64, 'base64'); } catch { fail++; console.log(`fail\t${base}\tbad base64`); continue; }
+    if (d.bytes != null && buf.length !== d.bytes) { fail++; console.log(`fail\t${base}\tbytes ${buf.length} != ${d.bytes}`); continue; }
+    const old = fs.existsSync(target) ? fs.readFileSync(target) : null;
+    const same = old && Buffer.compare(old, buf) === 0;
+    if (!same) { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, buf); }
+    console.log(`${same ? 'same' : 'updated'}\t${base}\trev=${revOf(c.json)}\t${buf.length}B\t${target}`);
+  }
+  if (!newest.size) console.log('no successful markdown exports found');
+  process.exitCode = fail ? 1 : 0;
+}
+
+// Top-level ids from an outline-style xml fragment; short ids '.N' take the last full prefix.
+function topIds(xml) {
+  const ids = []; let prefix = null; let depth = 0;
+  const re = /<(\/?)([a-zA-Z]+)([^>]*?)(\/?)>/g; let m;
+  while ((m = re.exec(xml))) {
+    const [, close, tag, attrs, self] = m;
+    if (close) { depth--; continue; }
+    const idm = attrs.match(/\bid='([^']+)'/);
+    if (idm) {
+      let id = idm[1];
+      if (!id.startsWith('.')) prefix = id.split('.')[0]; else if (prefix) id = prefix + id;
+      if (depth === 1 && tag !== 'gap') ids.push(id);
+    }
+    if (!self) depth++;
+  }
+  return ids;
+}
+
+function ids(calls, node) {
+  if (!node) die('ids needs --node NODE_ID (the tab body id, files[].content.id)');
+  const mine = calls.filter(c => c.input.ref && c.input.ref.id === node && c.json && c.json.verdict === 'allow');
+  if (!mine.length) die(`no successful calls on node ${node} in this session`);
+  // Walk the calls in order. A base is trusted only if it covers the whole tab:
+  //  - a complete outline read (a page with no `from` + the newest page of that rev complete), or
+  //  - the ack of a blob insert whose anchor is the anchor of the trusted base before it
+  //    (a full-tab replace). A blob insert anywhere else is a partial replace: no trusted base.
+  const keep = args.keep != null ? +args.keep : 2; // title + byline stay; the blob goes in after them
+  if (!(keep >= 1)) die('--keep must be >= 1 (the blob is inserted after block #keep)');
+  let best = null, why = 'no complete outline read and no full-tab replace ack on this node — do one outline read (all pages)';
+  const pages = new Map();
+  for (const c of mine) {
+    const ops = c.tool === 'update' && c.input.payload && c.input.payload.ops;
+    if (c.tool === 'read' && c.json.data && /outline='true'/.test(c.json.data.xml || '')) {
+      const r = c.json.data.rev; const p = pages.get(r) || { ids: [], head: false };
+      if (!(c.input.payload && c.input.payload.from)) p.head = true; // a page that starts at the top of the tab
+      p.ids.push(...topIds(c.json.data.xml)); pages.set(r, p);
+      if (p.head && c.json.data.complete !== false) {
+        const all = [...new Set(p.ids)];
+        best = { src: `outline#${c.n} keep-first=${keep}`, rev: r, n: c.n, seq: c.seq, anchor: all[keep - 1], ids: all.slice(keep) };
+      }
+    } else if (ops && ops[0] && ops[0].op === 'insert' && ((ops[0].source || {}).from || {}).kind === 'blob') {
+      const anchor = ops[0].target && ops[0].target.ids && ops[0].target.ids[0];
+      const m = (c.json.xml || '').match(/<doc op='0'>([\s\S]*?)<\/doc>/);
+      if (best && m && anchor === best.anchor) best = { src: `ack#${c.n}`, rev: c.json.rev, n: c.n, seq: c.seq, anchor, ids: topIds('<r>' + m[1] + '</r>') };
+      else { best = null; why = `update#${c.n} was a partial blob replace (anchor ${anchor} is not the trusted kept-anchor) — do one outline read (all pages)`; }
+    }
+  }
+  if (!best) { console.error(`docsync: node ${node}: ${why}`); process.exit(1); }
+  const later = mine.filter(c => c.seq > best.seq && c.tool === 'update').length;
+  const warn = later ? ` WARNING: ${later} later update(s) on this node may have added top-level blocks — re-read the outline` : '';
+  console.error(`node=${node} rev=${best.rev} from=${best.src} count=${best.ids.length}${best.anchor ? ' kept-anchor=' + best.anchor : ''}${warn}`);
+  console.log(JSON.stringify(best.ids));
+  process.exitCode = later ? 1 : 0;
+}
+
+// Drop the header on both sides (exports and the repo copies carry it; files written by hand may not): '# Title', blank, 'Mon D, YYYY · @Name' byline; normalise whitespace.
+function norm(s) {
+  let lines = s.replace(/\r/g, '').split('\n');
+  {
+    if (/^# /.test(lines[0])) lines.shift();
+    while (lines.length && !lines[0].trim()) lines.shift();
+    if (/^[A-Z][a-z]{2} \d{1,2}, \d{4}( · .*)?$/.test(lines[0])) lines.shift();
+  }
+  return lines.map(l => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function check(pairs) {
+  if (!pairs.length || pairs.length % 2) die('check needs pairs: LOCAL.md EXPORT.md ...');
+  let fail = 0;
+  for (let i = 0; i < pairs.length; i += 2) {
+    const [a, b] = [pairs[i], pairs[i + 1]];
+    if (!fs.existsSync(a) || !fs.existsSync(b)) { fail++; console.log(`fail\t${a}\tmissing ${fs.existsSync(a) ? b : a}`); continue; }
+    const x = norm(fs.readFileSync(a, 'utf8')).split('\n');
+    const y = norm(fs.readFileSync(b, 'utf8')).split('\n');
+    let k = 0; while (k < x.length && k < y.length && x[k] === y[k]) k++;
+    if (k === x.length && k === y.length) { console.log(`ok\t${a}`); continue; }
+    fail++;
+    const cut = s => (s === undefined ? '<end>' : s.length > 120 ? s.slice(0, 120) + '…' : s);
+    console.log(`fail\t${a}\tline ${k + 1}: local «${cut(x[k])}» docs «${cut(y[k])}» (lines ${x.length}/${y.length})`);
+  }
+  process.exitCode = fail ? 1 : 0;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const cmd = args._.shift();
+if (!cmd || cmd === '-h' || cmd === '--help' || 'help' in args) {
+  const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1)) { if (!l.startsWith('//')) break; head.push(l.slice(3)); }
+  console.log(head.join('\n'));
+  process.exit(0);
+}
+if (cmd === 'check') check(args._);
+else {
+  // default: the newest session of this project; --session all: every session, oldest first (ids/revs carry over between sessions)
+  const sessions = !args.session.length ? projectSessions().slice(-1) : args.session.includes('all') ? projectSessions() : args.session;
+  let calls = loadCalls(sessions);
+  if (args.upto) calls = calls.filter(c => c.n < +args.upto); // replay: state as it was before call #N (tests)
+  if (cmd === 'scan') scan(calls);
+  else if (cmd === 'decode') decode(calls, args.out, args.map);
+  else if (cmd === 'ids') ids(calls, args.node);
+  else die('unknown command ' + cmd);
+}

@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// rgs — rg с окном вокруг совпадения (в символах, не байтах), лимитами и итоговой строкой.
+// Шаблон и все флаги, кроме своих, передаются rg как есть (-i, -F, -e, -g, -t, -w, -P, -S ...).
+// Свои флаги: --ctx N (символов слева и справа, 80), --per-file N (совпадений на файл, 10),
+//             --max N (всего совпадений, 40).
+// -l/-c/--count-matches/--files/--json/-A/-B/-C: rgs не нужен, вызывается обычный rg.
+// (-L у rg — это --follow, его rgs обрабатывает сам.)
+'use strict';
+const { spawn } = require('child_process');
+const readline = require('readline');
+
+let ctx = 80, perFile = 10, max = 40;
+const rgArgs = [];
+const argv = process.argv.slice(2);
+const num = (v, name) => { const n = Number(v); if (!Number.isInteger(n) || n < 0) { console.error(`rgs: ${name} expects a non-negative integer`); process.exit(2); } return n; };
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === '--') { rgArgs.push(...argv.slice(i)); break; }
+  let m;
+  if ((m = a.match(/^--(ctx|per-file|max)(?:=(.*))?$/))) {
+    const v = m[2] !== undefined ? m[2] : argv[++i];
+    if (m[1] === 'ctx') ctx = num(v, '--ctx'); else if (m[1] === 'per-file') perFile = num(v, '--per-file'); else max = num(v, '--max');
+    continue;
+  }
+  if (a === '-h' || a === '--help') {
+    console.log('rgs [--ctx 80] [--per-file 10] [--max 40] [rg flags] PATTERN [PATH...]\n' +
+      'Prints each file path, then "LINE: …window…" around every match; a summary line at the end.\n' +
+      '--ctx N: characters (not bytes) on each side; --per-file N: matches shown per file; --max N: matches shown in total.\n' +
+      'Other flags go to rg as is; with -l/-c/--count-matches/--files/--json/-A/-B/-C plain rg runs instead.\n' +
+      'stdin is not read: "cmd | rgs PATTERN" searches the current directory; use rg for a stream.');
+    process.exit(0);
+  }
+  rgArgs.push(a);
+}
+const passthrough = rgArgs.some(a => /^-[a-zA-Z]*[lc]$/.test(a) && !/[efgtTmABCMjrE]/.test(a.slice(1, -1)) || /^(-l|-c|--files|--files-with-matches|--files-without-match|--count|--count-matches|--json|--type-list|-[ABC]\d*|--(after|before)?-?context(=.*)?)$/.test(a));
+if (passthrough) {
+  const p = spawn('rg', rgArgs, { stdio: 'inherit' });
+  p.on('error', e => { console.error(`rgs: failed to start rg: ${e.message}`); process.exit(2); });
+  p.on('exit', c => process.exit(c ?? 2));
+  return;
+}
+
+const sortArgs = rgArgs.some(a => /^--sortr?(=|$)/.test(a)) ? [] : ['--sort=path']; // стабильный порядок: одинаковые лимиты дают одинаковый вывод
+const rg = spawn('rg', ['--json', ...sortArgs, ...rgArgs], { stdio: ['ignore', 'pipe', 'inherit'] });
+rg.on('error', e => { console.error(`rgs: failed to start rg: ${e.message}`); process.exit(2); });
+process.stdout.on('error', e => { if (e.code === 'EPIPE') process.exit(0); throw e; });
+const rl = readline.createInterface({ input: rg.stdout });
+const fileOrder = [];
+const files = new Map(); // path -> {total, shown}
+let shownTotal = 0, out = [];
+const flat = s => s.replace(/\r?\n/g, '⏎').replace(/\t/g, ' ');
+
+rl.on('line', line => {
+  let o; try { o = JSON.parse(line); } catch { return; }
+  if (o.type !== 'match') return;
+  const d = o.data;
+  const path = d.path.text ?? Buffer.from(d.path.bytes, 'base64').toString();
+  let f = files.get(path);
+  if (!f) { f = { total: 0, shown: 0, printedHeader: false }; files.set(path, f); fileOrder.push(path); }
+  if (f.shown >= perFile || shownTotal >= max) { f.total += d.submatches.length || 1; return; } // лимит исчерпан: только считаем
+  let buf = d.lines.text !== undefined ? Buffer.from(d.lines.text) : Buffer.from(d.lines.bytes, 'base64');
+  { let e = buf.length; while (e > 0 && (buf[e - 1] === 10 || buf[e - 1] === 13)) e--; buf = buf.subarray(0, e); }
+  const subs = d.submatches.length ? d.submatches : [{ start: 0, end: 0 }];
+  f.total += subs.length;
+  // Окна по символам: переводим байтовые смещения в позиции символов строки.
+  const chars = Array.from(buf.toString());
+  const byteToChar = []; { let b = 0; chars.forEach((c, i) => { byteToChar[b] = i; b += Buffer.byteLength(c); }); byteToChar[b] = chars.length; }
+  const toC = b => { while (byteToChar[b] === undefined && b > 0) b--; return byteToChar[b] ?? 0; };
+  // Склеиваем пересекающиеся окна в одной строке.
+  const wins = [];
+  for (const s of subs) {
+    if (f.shown >= perFile || shownTotal >= max) break;
+    const a = toC(s.start), z = toC(s.end);
+    const lo = Math.max(0, a - ctx), hi = Math.min(chars.length, z + ctx);
+    const last = wins[wins.length - 1];
+    if (last && lo <= last.hi) { last.hi = Math.max(last.hi, hi); last.n++; } else wins.push({ lo, hi, n: 1 });
+    f.shown++; shownTotal++;
+  }
+  if (!wins.length) return;
+  if (!f.printedHeader) { out.push(path); f.printedHeader = true; }
+  for (const w of wins) {
+    let t = flat(chars.slice(w.lo, w.hi).join('')).replace(/\s+$/, '');
+    if (w.lo > 0) t = '…' + t;
+    if (w.hi < chars.length && chars.slice(w.hi).join('').trim()) t += '…';
+    out.push(`${d.line_number}: ${t}`);
+  }
+});
+
+rg.on('close', code => {
+  process.stdout.write(out.join('\n') + (out.length ? '\n' : ''));
+  let all = 0, hidden = 0, hiddenFiles = 0;
+  for (const f of files.values()) { all += f.total; if (f.total > f.shown) { hidden += f.total - f.shown; hiddenFiles++; } }
+  if (code === 1 && !all) { console.log('rgs: no matches'); process.exit(1); }
+  if (code !== 0 && code !== 1 && !all) { console.log(`rgs: rg exited with code ${code}, see the message above`); process.exit(code ?? 2); }
+  let s = `rgs: matches ${all}, files ${files.size}`;
+  if (hidden) s += `; not shown ${hidden} (in ${hiddenFiles} files): narrow the pattern or path; per-file counts: rg -c with the same flags; all matches in one file: rgs --per-file N FILE`;
+  console.log(s);
+  process.exit(code === 1 ? 0 : code ?? 2);
+});

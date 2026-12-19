@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# bwait — блокирующее ожидание фонового прогона с коротким итогом. Только bash и coreutils.
+set -u
+USAGE='bwait start NAME [--dir DIR] -- command [arg…]
+bwait [NAME…] [--pid PID]… [--file PATH]… [--log FILE] [--until RE] [--fail RE]
+      [--code-file FILE] [--any] [--new] [--max SEC] [--beat SEC] [--tail N] [--grep RE] [--width N]
+
+start   runs the command detached from the call (setsid nohup), writes $BWAIT_DIR/NAME.{log,pid,code}
+        and exits at once. A single string argument runs via bash -o pipefail -c.
+        In the Claude Code sandbox the job lives only until the Bash call ends: wait in the same call.
+        Not meant for long-lived servers (dev servers, watchers): use your usual process manager.
+NAME    wait for a job from start to finish (file NAME.code); its log is used for the summary.
+--pid   wait until the process exits (exit code of a foreign process is unknown; see --code-file).
+--file  wait until the file exists (e.g. x.done).
+--until wait for a log line matching RE (bash extended regex).
+--fail  exit with code 3 as soon as a log line matches RE.
+--new   match --until/--fail only against lines appended after bwait started
+        (a log with earlier runs, or with an error already seen and handled).
+--any   one satisfied condition is enough (default: all are required).
+--max   how long to wait per call, default 280 s. Claude Code: 540 in the foreground
+        (Bash timeout 600000), 1800 in the background. Codex: 3600 in an exec_command
+        session, then wait via write_stdin with yield 300000. 0 = no limit (may wait forever).
+--beat  print a "running…" line every SEC (at most once per 60 s); default off.
+--tail  how many last log lines to show in the summary (15; 0 = none).
+--grep  instead of the tail, show the last 20 lines matching RE (from the last 20000 log lines).
+--width truncate summary lines to N characters (300).
+
+Exit codes: 0 = done, job exited 0 or code unknown; 1 = done, job exit code not 0;
+3 = --fail matched; 4 = process vanished without leaving a code; 75 = still running: run
+the same command again; 2 = bad arguments. The first output line is always "bwait: …".
+Job directory: $BWAIT_DIR, default ${TMPDIR:-/tmp}/bwait.'
+
+die() { echo "bwait: $*" >&2; exit 2; }
+# starttime процесса из /proc/PID/stat; зомби считается завершённым.
+start_of() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s
+  case $1 in Z|X) return 1 ;; esac; echo "${20}"; }
+DIR=${BWAIT_DIR:-${TMPDIR:-/tmp}/bwait}
+
+# ---------- start ----------
+if [ "${1:-}" = start ]; then
+  shift; name=${1:-}; [ -n "$name" ] || die "start: name required"; shift
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "start: name may contain only letters, digits, . _ -"
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do
+    case $1 in --dir) DIR=$2; shift 2 ;; *) die "start: unknown flag $1" ;; esac
+  done
+  [ "${1:-}" = -- ] || die "start: command required after --"; shift; [ $# -gt 0 ] || die "start: empty command"
+  mkdir -p "$DIR" || die "cannot create $DIR"
+  b=$DIR/$name
+  if [ -e "$b.pid" ] && [ ! -e "$b.code" ] && read -r op ost < "$b.pid" && [ "$(start_of "$op")" = "$ost" ]; then
+    die "job $name is still running (pid $op); wait for it: bwait $name"
+  fi
+  rm -f "$b.code" "$b.pid"; : > "$b.log"; printf '%q ' "$@" > "$b.cmd"
+  if [ $# -eq 1 ]; then set -- bash -o pipefail -c "$1"; fi
+  # Код пишется атомарно (tmp + mv), чтобы ожидалка не прочла пустой файл.
+  setsid nohup bash -c 'code=0; "$@" || code=$?; echo "$code" > "$0.code.tmp"; mv "$0.code.tmp" "$0.code"' \
+    "$b" "$@" >> "$b.log" 2>&1 < /dev/null &
+  jp=$!; echo "$jp $(start_of "$jp" || echo gone)" > "$b.pid"   # pid и starttime: защита от повтора PID
+  echo "bwait: started $name (pid $jp) · log $b.log · wait: bwait $name"
+  exit 0
+fi
+
+# ---------- wait ----------
+names=() pids=() files=() log='' until_re='' fail_re='' codefile='' any=0 new=0 max=280 beat=0 ntail=15 grep_re='' width=300
+while [ $# -gt 0 ]; do
+  case $1 in --pid|--file|--log|--until|--fail|--code-file|--max|--beat|--tail|--grep|--width)
+    [ $# -ge 2 ] || die "$1: value required" ;; esac
+  case $1 in
+    -h|--help) echo "$USAGE"; exit 0 ;;
+    wait) shift ;;
+    --pid) pids+=("$2"); shift 2 ;;
+    --file) files+=("$2"); shift 2 ;;
+    --log) log=$2; shift 2 ;;
+    --until) until_re=$2; shift 2 ;;
+    --fail) fail_re=$2; shift 2 ;;
+    --code-file) codefile=$2; shift 2 ;;
+    --any) any=1; shift ;;
+    --new) new=1; shift ;;
+    --max) max=$2; shift 2 ;;
+    --beat) beat=$2; shift 2 ;;
+    --tail) ntail=$2; shift 2 ;;
+    --grep) grep_re=$2; shift 2 ;;
+    --width) width=$2; shift 2 ;;
+    -*) die "unknown flag $1 (bwait --help)" ;;
+    *) names+=("$1"); shift ;;
+  esac
+done
+for v in "$max" "$beat" "$ntail" "$width"; do [[ $v =~ ^[0-9]+$ ]] || die "expected a number: $v"; done
+for p in "${pids[@]+"${pids[@]}"}"; do [[ $p =~ ^[0-9]+$ ]] || die "--pid: not a number: $p"; done
+minbeat=${BWAIT_MIN_BEAT:-60}; [ "$beat" -eq 0 ] || [ "$beat" -ge "$minbeat" ] || beat=$minbeat
+for n in "${names[@]+"${names[@]}"}"; do
+  [ -e "$DIR/$n.pid" ] || [ -e "$DIR/$n.code" ] || die "no job $n in $DIR (bwait start $n -- …)"
+done
+[ ${#names[@]} -eq 1 ] && [ -z "$log" ] && log=$DIR/${names[0]}.log
+[ ${#names[@]} -eq 1 ] && [ -z "$codefile" ] && codefile=$DIR/${names[0]}.code
+[ -z "$until_re$fail_re" ] || [ -n "$log" ] || die "--until/--fail require --log"
+[ ${#names[@]} -gt 0 ] || [ ${#pids[@]} -gt 0 ] || [ ${#files[@]} -gt 0 ] || [ -n "$until_re" ] \
+  || die "nothing to wait for: give NAME, --pid, --file, or --log with --until"
+
+declare -A pstart=()
+for p in "${pids[@]+"${pids[@]}"}"; do pstart[$p]=$(start_of "$p" || echo gone); done
+shopt -s extglob
+# Строка для вывода: без CR-прогресса (берётся последний кадр) и без ANSI-цветов.
+clean() { local l=${1%$'\r'}; l=${l##*$'\r'}; printf '%s' "${l//$'\e'\[*([0-9;?])[A-Za-z]/}"; }
+cut_line() { local l; l=$(clean "$1"); [ ${#l} -le "$width" ] && printf '%s\n' "$l" || printf '%s…\n' "${l:0:width}"; }
+human() { local s=$1; [ "$s" -ge 60 ] && printf '%dm%02ds' $((s/60)) $((s%60)) || printf '%ds' "$s"; }
+size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
+last_line() { tail -n 1 "$1" 2>/dev/null | tr -d '\0'; }
+for f in "$log" "${files[@]+"${files[@]}"}" "$codefile"; do   # опечатка в пути = вечное ожидание
+  [ -n "$f" ] && [ ! -e "$f" ] && [ ! -d "$(dirname -- "$f")" ] && echo "bwait: warning: no directory $(dirname -- "$f")" >&2
+done
+
+# Инкрементальный разбор лога: читаются только новые полные строки.
+off=0; matched=0; failed=''; have_grep=0; command -v grep >/dev/null && have_grep=1
+[ $new = 1 ] && [ -n "$log" ] && off=$(size_of "$log")
+scan_log() {
+  [ -n "$until_re$fail_re" ] && [ -n "$log" ] && [ -f "$log" ] || return 0
+  local size chunk line; size=$(size_of "$log")
+  [ "$size" -lt "$off" ] && off=0          # лог пересоздан
+  [ "$size" -gt "$off" ] || return 0
+  # NUL заменяется пробелом: bash не хранит NUL, а число байт должно сойтись со смещением.
+  chunk=$(tail -c +$((off + 1)) "$log" | head -c $((size - off)) | tr '\0' ' '; echo x); chunk=${chunk%x}
+  case $chunk in *$'\n'*) ;; *) return 0 ;; esac
+  chunk=${chunk%$'\n'*}$'\n'
+  off=$((off + $(printf '%s' "$chunk" | LC_ALL=C wc -c)))
+  if [ $have_grep = 1 ]; then              # быстрый путь; без grep — цикл bash ниже
+    if [ -n "$fail_re" ] && line=$(printf '%s' "$chunk" | grep -E -m1 -- "$fail_re"); then failed=$line; return 0; fi
+    if [ -n "$until_re" ] && printf '%s' "$chunk" | grep -E -q -- "$until_re"; then matched=1; fi
+    return 0
+  fi
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    if [ -n "$fail_re" ] && [[ $line =~ $fail_re ]]; then failed=$line; return 0; fi
+    if [ -n "$until_re" ] && [[ $line =~ $until_re ]]; then matched=1; fi
+  done <<< "${chunk%$'\n'}"
+}
+
+pid_alive() { local p=$1 s; s=$(start_of "$p") || return 1; [ "$s" = "${pstart[$p]}" ]; }
+job_state() {  # 0 — есть код, 1 — идёт, 2 — исчезла без кода
+  local b=$DIR/$1 p st; [ -s "$b.code" ] && return 0
+  read -r p st < "$b.pid" 2>/dev/null || return 2
+  if [ -n "${st:-}" ] && [ "$st" != gone ]; then [ "$(start_of "$p")" = "$st" ] && return 1
+  else start_of "$p" >/dev/null && return 1; fi
+  sleep 0.3; [ -s "$b.code" ] && return 0; return 2
+}
+vanished=''
+check() {  # 0 — условие выполнено
+  local need=0 ok=0 n p f st
+  for n in "${names[@]+"${names[@]}"}"; do need=$((need+1)); job_state "$n"; st=$?
+    if [ $st -eq 0 ]; then ok=$((ok+1)); elif [ $st -eq 2 ]; then vanished+="$n "; ok=$((ok+1)); fi; done
+  for p in "${pids[@]+"${pids[@]}"}"; do need=$((need+1)); pid_alive "$p" || ok=$((ok+1)); done
+  for f in "${files[@]+"${files[@]}"}"; do need=$((need+1)); [ -e "$f" ] && ok=$((ok+1)); done
+  if [ -n "$until_re" ]; then need=$((need+1)); [ $matched -eq 1 ] && ok=$((ok+1)); fi
+  if [ $any -eq 1 ]; then [ $ok -gt 0 ]; else [ $ok -eq $need ]; fi
+}
+
+t0=$(date +%s); next_beat=$((t0 + beat)); delay=1
+scan_log
+while :; do
+  [ -n "$failed" ] && break
+  vanished=''; check && break
+  now=$(date +%s)
+  if [ "$max" -gt 0 ] && [ $((now - t0)) -ge "$max" ]; then
+    sz=''; [ -n "$log" ] && [ -f "$log" ] && sz=" · log $(( $(size_of "$log") / 1024 )) KiB"
+    [ -n "$log" ] && [ ! -e "$log" ] && sz=" · log $log does not exist yet"
+    echo "bwait: STILL RUNNING ($(human $((now - t0))) in this call$sz). Run the same command again."
+    if [ -n "$log" ] && [ -f "$log" ]; then
+      l=$(last_line "$log"); [ -n "$l" ] && cut_line "last line: $l"
+    fi
+    exit 75
+  fi
+  if [ "$beat" -gt 0 ] && [ "$now" -ge "$next_beat" ]; then
+    l=''; [ -n "$log" ] && [ -f "$log" ] && l=$(last_line "$log")
+    cut_line "bwait: running $(human $((now - t0)))${l:+ · $l}"; next_beat=$((now + beat))
+  fi
+  sleep "$delay"; [ $delay -lt 5 ] && delay=$((delay + 1))
+  scan_log
+done
+
+# ---------- итог ----------
+el=$(human $(( $(date +%s) - t0 )))
+parse_code() {  # «exit N», «exit=N», «exit code: N», старые русские «код выхода: N»/«код N» или файл из одного числа; иначе пусто
+  local t; t=$(head -c 400 "$1" 2>/dev/null | tr -d '\r\0')
+  if [[ $t =~ [Ee][Xx][Ii][Tt]([[:space:]]*[Cc][Oo][Dd][Ee])?[[:space:]:=]*(-?[0-9]+) ]]; then echo "${BASH_REMATCH[2]}"
+  elif [[ $t =~ (К|к)од([[:space:]]+выхода)?[[:space:]:=]*(-?[0-9]+) ]]; then echo "${BASH_REMATCH[3]}"
+  elif [[ $t =~ ^[[:space:]]*(-?[0-9]+)[[:space:]]*$ ]]; then echo "${BASH_REMATCH[1]}"; fi
+}
+code=''
+if [ -n "$codefile" ] && [ -e "$codefile" ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do   # файл мог быть уже создан, но ещё не дописан
+    code=$(parse_code "$codefile"); [ -n "$code" ] && break; sleep 0.3
+  done
+fi
+info=''
+if [ -n "$log" ] && [ -f "$log" ]; then
+  info=" · log $log ($(wc -l < "$log") lines, $(( $(size_of "$log") / 1024 )) KiB)"
+fi
+if [ -n "$failed" ]; then
+  echo "bwait: STOPPED by --fail after $el$info"; cut_line "line: $failed"; rc=3
+  echo "(if this line is not a run failure, keep waiting with --new)"
+elif [ -n "$vanished" ] && [ -z "$code" ]; then
+  echo "bwait: process of job ${vanished% } vanished without an exit code (killed?) after $el$info"; rc=4
+elif [ ${#names[@]} -gt 1 ]; then
+  echo "bwait: DONE after $el · jobs ${#names[@]}$info"; rc=0
+elif [ -n "$code" ]; then
+  [ "$code" = 0 ] && rc=0 || rc=1
+  echo "bwait: DONE after $el · exit $code$info"
+elif [ -n "$codefile" ] && [ -e "$codefile" ]; then
+  cut_line "bwait: DONE after $el · no exit code in $codefile: \"$(head -c 120 "$codefile" | tr -d '\0' | tr '\n' ' ')\"$info"; rc=0
+else
+  echo "bwait: DONE after $el · exit code unknown$info"; rc=0
+fi
+if [ ${#names[@]} -gt 1 ]; then
+  for n in "${names[@]}"; do job_state "$n"; st=$?
+    if [ $st -eq 1 ]; then echo "  $n: still running"; continue; fi
+    c=$(parse_code "$DIR/$n.code"); echo "  $n: exit ${c:-? (vanished without a code)}"
+    [ "${c:-x}" = 0 ] || { [ $rc -eq 0 ] && rc=1; }; done
+fi
+if [ -n "$log" ] && [ -f "$log" ]; then
+  if [ -n "$grep_re" ]; then
+    echo "--- log lines matching \"$grep_re\" (last 20) ---"
+    hits=(); while IFS= read -r l || [ -n "$l" ]; do [[ $l =~ $grep_re ]] && hits+=("$l"); done < <(tail -n 20000 "$log" | tr -d '\0')
+    from=$(( ${#hits[@]} > 20 ? ${#hits[@]} - 20 : 0 ))
+    for l in "${hits[@]:from}"; do cut_line "$l"; done
+    [ ${#hits[@]} -eq 0 ] && echo "(none)"
+  elif [ "$ntail" -gt 0 ]; then
+    echo "--- log tail ($ntail) ---"
+    tail -n "$ntail" "$log" | tr -d '\0' | while IFS= read -r l || [ -n "$l" ]; do cut_line "$l"; done
+  fi
+fi
+exit $rc

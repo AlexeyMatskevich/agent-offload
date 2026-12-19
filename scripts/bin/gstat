@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# gstat [git diff args …] — like --stat, without the noise from binary files.
+# Text files: "+added -deleted path". Binary files (images, snapshots, archives) are not listed;
+# they are folded into one line, counted by extension and by top-two-level directory.
+# Arguments go to `git diff --numstat` as is: gstat; gstat --cached; gstat A..B -- src;
+# gstat --show REV — the same for one commit (git show).
+# GSTAT_MAX (default 80) — how many text lines to show; the rest become a counter.
+set -euo pipefail
+max=${GSTAT_MAX:-80}
+case "${1:-}" in -h|--help) sed -n "2,7p" "$0" | sed "s/^# \{0,1\}//"; exit 0 ;; esac
+g=(git -c core.quotePath=false)
+if [ "${1:-}" = "--show" ]; then shift; cmd=("${g[@]}" show --format= --numstat "$@"); else cmd=("${g[@]}" diff --numstat "$@"); fi
+# Сначала весь вывод git: при ошибке git — его код и его сообщение, без пустой сводки.
+out=$("${cmd[@]}") || exit $?
+printf '%s\n' "$out" | awk -F'\t' -v max="$max" '
+  function newpath(p) {
+    # «a/{old => new}/f», «{ => sub}/f», «old => new», «"путь с кавычками"»
+    gsub(/^"|"$/, "", p); gsub(/" => "/, " => ", p)
+    if (match(p, /\{[^{}]* => [^{}]*\}/)) {
+      nw = substr(p, RSTART + 1, RLENGTH - 2); sub(/^.* => /, "", nw)
+      p = substr(p, 1, RSTART - 1) nw substr(p, RSTART + RLENGTH); gsub(/\/\/+/, "/", p); sub(/^\//, "", p)
+    } else if (p ~ / => /) sub(/.* => /, "", p)
+    return p
+  }
+  $1 == "-" {
+    nb++; p = newpath($3)
+    e = p; sub(/.*\//, "", e)
+    if (e ~ /.\.[A-Za-z0-9]+$/) { sub(/.*\./, "", e); e = tolower(e) } else e = "(no ext)"
+    ext[e]++
+    n = split(p, d, "/"); dir = (n > 2) ? d[1] "/" d[2] "/" : (n == 2 ? d[1] "/" : "./")
+    dirs[dir]++
+    next
+  }
+  NF >= 3 {
+    nt++; add += $1; del += $2
+    if (nt <= max) printf "%+6d %-6s %s\n", $1, "-" $2, $3
+  }
+  END {
+    if (nt > max) printf "… %d more text files\n", nt - max
+    printf "text: %d files, +%d -%d\n", nt, add, del
+    if (nb) {
+      s = ""; for (e in ext) s = s sprintf("%s%s %d", (s ? ", " : ""), e, ext[e])
+      printf "binary: %d files (%s)", nb, s
+      k = 0; for (x in dirs) k++; t = ""
+      for (i = 0; i < 8 && i < k; i++) { bx = ""; for (x in dirs) if (!(x in used) && (bx == "" || dirs[x] > dirs[bx])) bx = x; used[bx] = 1; t = t sprintf("%s%s %d", (t ? ", " : ""), bx, dirs[bx]) }
+      printf "; dirs: %s%s\n", t, (k > 8 ? sprintf(", … %d more", k - 8) : "")
+      print "list binaries: git diff --numstat … | awk -F\"\\t\" '"'"'$1==\"-\"{print $3}'"'"'"
+    }
+  }'
