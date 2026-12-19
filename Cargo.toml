@@ -6,10 +6,10 @@ rust-version = "1.88"
 description = "Offload log digests and code search from coding agents to a local OpenAI-compatible model (CLI + MCP server)"
 license = "MIT"
 
-# serde_json и regex — от авторов экосистемы (serde, rust-lang/regex); cap-std и
-# cap-fs-ext (Bytecode Alliance) — доступ к файлам только внутри открытых каталогов.
-# rustix (Bytecode Alliance, уже есть в дереве через cap-std) — сигналы группе процессов qrun.
-# HTTP к серверу модели — свой, на std::net: только локальный адрес и прокси песочницы.
+# serde_json and regex come from the ecosystem's own authors (serde, rust-lang/regex); cap-std and
+# cap-fs-ext (Bytecode Alliance) restrict file access to inside opened directories.
+# rustix (Bytecode Alliance, already in the tree via cap-std) sends signals to qrun's process group.
+# HTTP to the model server is our own, on std::net: only a local address and the sandbox proxy.
 [dependencies]
 serde_json = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }

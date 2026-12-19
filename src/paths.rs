@@ -1,18 +1,18 @@
-//! Какие файлы вообще можно читать. MCP-сервер работает вне песочницы агента,
-//! с правами пользователя, поэтому сам ограничивает чтение:
-//! - только разрешённые корни. Каждый корень открывается один раз как
-//!   cap_std::fs::Dir (единственное место с «внешними» правами), а файл
-//!   открывается относительно своего корня: ядро (openat2 RESOLVE_BENEATH)
-//!   не даёт выйти за корень ни через .., ни через ссылки. Ссылка в другой
-//!   разрешённый корень (result -> /nix/store/...) работает: путь сначала
-//!   разворачивается, и открывается уже внутри того корня, где он лежит;
-//! - тип смотрится до открытия и без перехода по ссылке: FIFO и устройства
-//!   не открываются вовсе;
-//! - после открытия путь дескриптора (/proc/self/fd) проверяется ещё раз:
-//!   ядро гарантирует «внутри корня», но не «тот самый файл» — ссылку внутри
-//!   корня могли подменить на .git/config между проверкой и открытием;
-//! - никаких ключей, секретов, конфигов агентов и .git;
-//! - значения, похожие на токены, маскируются до того, как текст увидит Qwen.
+//! Which files may be read at all. The MCP server runs outside the agent's sandbox,
+//! with the user's permissions, so it restricts reads itself:
+//! - only allowed roots. Each root is opened once as a
+//!   cap_std::fs::Dir (the only place with "ambient" authority), and a file
+//!   is opened relative to its root: the kernel (openat2 RESOLVE_BENEATH)
+//!   does not allow escaping the root via .. or via symlinks. A symlink into another
+//!   allowed root (result -> /nix/store/...) works: the path is resolved first
+//!   and then opened inside the root where it actually lives;
+//! - the type is checked before opening and without following symlinks: FIFOs and devices
+//!   are never opened;
+//! - after opening, the descriptor's path (/proc/self/fd) is checked again:
+//!   the kernel guarantees "inside the root" but not "the same file" - a symlink inside
+//!   the root could be swapped for .git/config between the check and the open;
+//! - no keys, secrets, agent configs or .git;
+//! - token-like values are masked before Qwen sees the text.
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, MetadataExt as CapMetadataExt, OpenOptions, OpenOptionsExt as CapOpenOptionsExt};
@@ -24,21 +24,21 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-const O_NONBLOCK: i32 = 0o4000; // на случай гонки: FIFO не повесит сервер
+const O_NONBLOCK: i32 = 0o4000; // in case of a race: a FIFO will not hang the server
 const O_NOCTTY: i32 = 0o400;
 
 pub fn uid() -> u32 {
     std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX)
 }
 
-/// Разрешённые корни и пояснение к ним (почему каталог запуска не взят).
+/// Allowed roots and a note about them (why the launch directory was not used).
 struct RootsConfig {
     paths: Vec<PathBuf>,
     note: Option<String>,
 }
 
-/// Канонический путь; у несуществующего каталога (qrun создаст его позже) —
-/// канонический родитель плюс имя.
+/// Canonical path; for a directory that does not exist yet (qrun creates it later),
+/// the canonical parent plus the name.
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
         (Some(d), Some(n)) => std::fs::canonicalize(d).map(|d| d.join(n)).unwrap_or_else(|_| p.to_path_buf()),
@@ -46,10 +46,10 @@ fn canon(p: &Path) -> PathBuf {
     })
 }
 
-/// Почему каталог запуска не годится в корни (None — годится): /, $HOME и
-/// каталоги над ним (там ключи и настройки), общие каталоги вроде /tmp (с битом
-/// sticky или открытые всем на запись) и каталоги над временными (`tmps`):
-/// там чужие и служебные каталоги, которые песочница прячет.
+/// Why the launch directory is not suitable as a root (None means it is): /, $HOME and
+/// directories above it (keys and settings live there), shared directories like /tmp (with the
+/// sticky bit or writable by everyone) and directories above the temporary ones (`tmps`):
+/// they hold other users' and service directories that the sandbox hides.
 fn cwd_refusal(cwd: &Path, home: &Path, tmps: &[&Path]) -> Option<&'static str> {
     if cwd == Path::new("/") {
         return Some("it is /");
@@ -66,19 +66,19 @@ fn cwd_refusal(cwd: &Path, home: &Path, tmps: &[&Path]) -> Option<&'static str> 
     None
 }
 
-/// Корни:
-/// - QWEN_TOOLS_ROOTS (через «:») заменяет корни по умолчанию целиком;
-/// - по умолчанию — каталог, в котором запущен процесс (Claude Code и Codex
-///   запускают MCP-сервер в каталоге проекта), если cwd_refusal его не отвергает
-///   (а без HOME — никогда: не понять, не домашний ли это каталог); плюс
-///   /tmp/claude-<uid>, если он есть и наш (туда пишет qrun в песочнице Claude
-///   Code: это TMPDIR песочницы), и /tmp/qrun (qrun без TMPDIR).
-///   Весь /tmp не открыт: там чужие и служебные каталоги, которые песочница прячет;
-/// - всегда — собственные личные каталоги qrun и qdigest ($QRUN_DIR или
-///   $TMPDIR/qrun, $TMPDIR/qdigest), иначе qrun не прочитал бы свой лог;
-/// - QWEN_TOOLS_ROOTS_EXTRA (через «:») добавляется к любому из вариантов.
+/// Roots:
+/// - QWEN_TOOLS_ROOTS (separated by ":") replaces the default roots entirely;
+/// - by default, the directory the process was started in (Claude Code and Codex
+///   start the MCP server in the project directory), unless cwd_refusal rejects it
+///   (and never without HOME: there is no telling whether it is the home directory); plus
+///   /tmp/claude-<uid> if it exists and is ours (qrun writes there in the Claude
+///   Code sandbox: it is the sandbox's TMPDIR), and /tmp/qrun (qrun without TMPDIR).
+///   /tmp as a whole is not opened: it holds other users' and service directories that the sandbox hides;
+/// - always, qrun's and qdigest's own private directories ($QRUN_DIR or
+///   $TMPDIR/qrun, $TMPDIR/qdigest), otherwise qrun could not read its own log;
+/// - QWEN_TOOLS_ROOTS_EXTRA (separated by ":") is added to either variant.
 ///
-/// `env` — чтение переменных окружения (в тестах подменяется).
+/// `env` reads environment variables (replaced in tests).
 fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf>, tmp: &Path) -> RootsConfig {
     let var = |k: &str| env(k).filter(|v| !v.trim().is_empty());
     let list = |raw: String| raw.split(':').filter(|s| !s.is_empty()).map(|p| canon(Path::new(p))).collect::<Vec<_>>();
@@ -92,7 +92,7 @@ fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf
             let how = "set QWEN_TOOLS_ROOTS to your project directories";
             match (cwd.map(|d| canon(&d)), home) {
                 (Err(e), _) => note = Some(format!("no working directory ({e}); {how}")),
-                // Без HOME не понять, не домашний ли это каталог: не открываем.
+                // Without HOME there is no telling whether this is the home directory: do not open it.
                 (Ok(cwd), None) => {
                     note = Some(format!("the working directory {} is not used as a root because HOME is not set; {how}", cwd.display()))
                 }
@@ -115,7 +115,7 @@ fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf
     }
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
-    // Каталог внутри другого корня уже разрешён: в списке он лишний.
+    // A directory inside another root is already allowed: it is redundant in the list.
     let all = paths.clone();
     paths.retain(|p| !all.iter().any(|q| q != p && p.starts_with(q)));
     RootsConfig { paths, note }
@@ -124,17 +124,17 @@ fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf
 static ROOTS_CONFIG: LazyLock<RootsConfig> =
     LazyLock::new(|| roots_from(&|k| std::env::var(k).ok(), std::env::current_dir(), &crate::privdir::tmp_root()));
 
-/// Разрешённые корни (см. roots_config).
+/// Allowed roots (see roots_config).
 pub static ROOTS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| ROOTS_CONFIG.paths.clone());
 
-/// Пояснение для агента и пользователя, если каталог запуска не стал корнем.
+/// Note for the agent and the user if the launch directory did not become a root.
 pub fn roots_note() -> Option<&'static str> {
     ROOTS_CONFIG.note.as_deref()
 }
 
-/// Совпадение с любым сегментом пути (каталогом или именем файла) запрещает чтение.
-/// .credentials.json и .device-keys.json — вход Claude Code, auth.json — Codex,
-/// bash-edit-diff — служебный каталог песочницы Claude Code в /tmp/claude-<uid>.
+/// A match on any path segment (directory or file name) denies reading.
+/// .credentials.json and .device-keys.json are the Claude Code login, auth.json is Codex's,
+/// bash-edit-diff is the Claude Code sandbox service directory in /tmp/claude-<uid>.
 const DENY_SEGMENTS: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".azure", ".okta", ".password-store", ".vault-token", ".docker", ".kube",
     "secrets", ".secrets", "keyrings", ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc",
@@ -145,10 +145,10 @@ const DENY_SEGMENTS: &[&str] = &[
 static DENY_NAME: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(?i)^\.env($|\.)|\.env$",                                   // .env, .env.local, prod.env
-        r"(?i)^id_(rsa|dsa|ecdsa|ed25519)(_[\w-]+)?$",                // приватные ключи ssh
+        r"(?i)^id_(rsa|dsa|ecdsa|ed25519)(_[\w-]+)?$",                // ssh private keys
         r"(?i)\.(pem|key|p12|pfx|jks|keystore|kdbx|age|gpg|asc|sec|tfvars)$",
         r"(?i)\.tfstate(\.backup)?$|^wg[\w-]*\.conf$|^secret-key",
-        // github_token, secrets.yaml, api-key.txt; но не tokens.ts и не tokenizer.py
+        // github_token, secrets.yaml, api-key.txt; but not tokens.ts or tokenizer.py
         r"(?i)^(.*[._-])?(secrets?|tokens?|passwords?|passwd|credentials?|api[-_]?keys?)(\.(txt|json|ya?ml|toml|env|conf|cfg|ini))?$",
     ]
     .iter()
@@ -157,7 +157,7 @@ static DENY_NAME: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 static ALLOW_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\.env\.(example|sample|template)$|\.pub$").unwrap());
 
-/// Разрешённые корни с лениво открытыми дескрипторами каталогов.
+/// Allowed roots with lazily opened directory descriptors.
 pub struct Roots {
     paths: Vec<PathBuf>,
     dirs: Vec<Mutex<Option<RootDir>>>,
@@ -171,12 +171,12 @@ struct RootDir {
 
 static ALLOWED: LazyLock<Roots> = LazyLock::new(|| Roots::new(ROOTS.clone()));
 
-/// Пустой относительный путь — это сам корень.
+/// An empty relative path is the root itself.
 fn dot(rel: &Path) -> &Path {
     if rel.as_os_str().is_empty() { Path::new(".") } else { rel }
 }
 
-/// Запреты по самому пути, без обращения к файловой системе.
+/// Denials based on the path itself, without touching the filesystem.
 fn deny_name(real: &Path) -> Option<String> {
     let segs: Vec<String> = real
         .components()
@@ -185,19 +185,19 @@ fn deny_name(real: &Path) -> Option<String> {
             _ => None,
         })
         .collect();
-    // Без учёта регистра: на нечувствительной к регистру ФС (exfat, vfat, ZFS
-    // casesensitivity=insensitive) «.GIT/config» — это .git/config, а canonicalize
-    // регистр не исправляет.
+    // Case-insensitive: on a case-insensitive FS (exfat, vfat, ZFS
+    // casesensitivity=insensitive) ".GIT/config" is .git/config, and canonicalize
+    // does not fix the case.
     for (i, s) in segs.iter().enumerate() {
         let s = s.to_ascii_lowercase();
         if DENY_SEGMENTS.contains(&s.as_str()) {
             return Some(format!("path contains \"{s}\""));
         }
-        // /tmp/cc-daemon-<uid>: служебный каталог Claude Code, песочница его прячет.
+        // /tmp/cc-daemon-<uid>: Claude Code service directory, hidden by the sandbox.
         if s.starts_with("cc-daemon-") {
             return Some("path contains a Claude Code daemon directory".into());
         }
-        // настройки агентов внутри проектов: .claude/settings*.json, .codex/config.toml
+        // agent settings inside projects: .claude/settings*.json, .codex/config.toml
         if (s == ".claude" || s == ".codex")
             && segs.get(i + 1).map(|n| n.to_ascii_lowercase()).is_some_and(|n| n.starts_with("settings") || n.starts_with("config"))
         {
@@ -217,10 +217,10 @@ fn deny_name(real: &Path) -> Option<String> {
 const TMP_FOREIGN: &str = "file in /tmp is owned by another user";
 const TMP_HARDLINK: &str = "file in /tmp has other hard links";
 
-/// Ограничения для файлов в /tmp. /tmp лежит на одной ФС с тем, что песочница
-/// прячет (/tmp/claude-<uid>/bash-edit-diff, /tmp/cc-daemon-<uid>), а жёсткую
-/// ссылку по пути не отличить от исходного файла: обычный файл с nlink > 1 в /tmp
-/// не читаем. Вне /tmp жёсткие ссылки обычны (pnpm, оптимизация /nix/store).
+/// Restrictions for files in /tmp. /tmp is on the same FS as what the sandbox
+/// hides (/tmp/claude-<uid>/bash-edit-diff, /tmp/cc-daemon-<uid>), and a hard
+/// link cannot be told apart from the original file by path: a regular file with nlink > 1 in /tmp
+/// is not read. Outside /tmp hard links are common (pnpm, /nix/store optimisation).
 fn tmp_reject(real: &Path, uid_of: u32, is_file: bool, nlink: u64) -> Option<&'static str> {
     if !real.starts_with("/tmp") {
         None
@@ -244,8 +244,8 @@ impl Roots {
         format!("outside the allowed roots ({}); the user can add directories with QWEN_TOOLS_ROOTS or QWEN_TOOLS_ROOTS_EXTRA", roots.join(", "))
     }
 
-    /// Корень, в котором лежит развёрнутый путь (самый глубокий из подходящих),
-    /// и путь относительно него.
+    /// The root containing the resolved path (the deepest matching one),
+    /// and the path relative to it.
     fn root_of<'a>(&self, real: &'a Path) -> Option<(usize, &'a Path)> {
         self.paths
             .iter()
@@ -254,9 +254,9 @@ impl Roots {
             .min_by_key(|(_, rel)| rel.components().count())
     }
 
-    /// Дескриптор корня. Открывается один раз; если каталог по этому пути
-    /// пересоздали (/tmp чистят), открывается заново. Сам корень не должен
-    /// быть ссылкой: в /tmp её мог бы подложить другой пользователь.
+    /// Root descriptor. Opened once; if the directory at this path was
+    /// recreated (/tmp gets cleaned), it is opened again. The root itself must not
+    /// be a symlink: in /tmp another user could plant one.
     fn dir(&self, i: usize) -> Result<Arc<Dir>, String> {
         let path = &self.paths[i];
         let err = |why: String| format!("allowed root {} is not usable: {why}", path.display());
@@ -268,7 +268,7 @@ impl Roots {
         if std::fs::canonicalize(path).map_err(|e| err(e.to_string()))? != *path {
             return Err(err("it is a symlink or not a canonical path".into()));
         }
-        // Единственное место, где при чтении используются права процесса целиком.
+        // The only place where reading uses the process's full ambient authority.
         let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority()).map_err(|e| err(e.to_string()))?;
         let md = dir.dir_metadata().map_err(|e| err(e.to_string()))?;
         if (md.dev(), md.ino()) != now {
@@ -279,13 +279,13 @@ impl Roots {
         Ok(dir)
     }
 
-    /// Открыть и проверить именно открытое.
+    /// Open, then check what was actually opened.
     pub fn open_checked(&self, p: &str, base: &Path, kind: Kind) -> Result<(File, PathBuf), String> {
         let abs = base.join(p);
         let nope = || format!("no such path or no access: {}", abs.display());
         let denied = |why: String| format!("read denied: {} - {why}", abs.display());
-        // Ссылки разворачиваем только чтобы выбрать корень и проверить имена;
-        // открывает ядро, внутри этого корня, по пути без ссылок.
+        // Symlinks are resolved only to pick the root and check the names;
+        // the kernel does the opening, inside that root, via a symlink-free path.
         let real = std::fs::canonicalize(&abs).map_err(|_| nope())?;
         let Some((i, rel)) = self.root_of(&real) else {
             return Err(denied(self.outside()));
@@ -295,8 +295,8 @@ impl Roots {
         }
         let root = self.dir(i)?;
         let rel = dot(rel);
-        // Тип — до открытия и без перехода по ссылке: FIFO, сокеты и устройства
-        // не открываются вовсе. Ссылка здесь означает подмену после canonicalize.
+        // Type is checked before opening and without following symlinks: FIFOs, sockets and devices
+        // are never opened. A symlink here means it was swapped after canonicalize.
         let md = root.symlink_metadata(rel).map_err(|_| nope())?;
         let wrong_kind = |is_file: bool, is_dir: bool| match kind {
             Kind::File if !is_file => Some(format!("not a regular file: {}", abs.display())),
@@ -317,7 +317,7 @@ impl Roots {
                 .map(cap_std::fs::File::into_std)
         };
         let f = opened.map_err(|_| nope())?;
-        // Защита в глубину: проверяем то, что реально открыто.
+        // Defence in depth: check what was actually opened.
         let real = fd_path(&f)?;
         if let Some(why) = self.root_of(&real).map_or_else(|| Some(self.outside()), |_| deny_name(&real)) {
             return Err(denied(why));
@@ -332,9 +332,9 @@ impl Roots {
         }
     }
 
-    /// Путь из вывода rg (относительно base) -> настоящий путь, если это обычный
-    /// файл внутри корней и не под запретом. Тип и владелец — через Dir корня,
-    /// без перехода по ссылкам; сам файл не открывается.
+    /// Path from rg output (relative to base) -> real path, if it is a regular
+    /// file inside the roots and not denied. Type and owner are taken via the root's Dir,
+    /// without following symlinks; the file itself is not opened.
     pub fn found_file(&self, p: &str, base: &Path) -> Option<PathBuf> {
         let real = std::fs::canonicalize(base.join(p)).ok()?;
         let (i, rel) = self.root_of(&real)?;
@@ -356,39 +356,39 @@ pub enum Kind {
     Any,
 }
 
-/// Настоящий путь открытого дескриптора.
+/// Real path of an open descriptor.
 fn fd_path(f: &File) -> Result<PathBuf, String> {
     std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|e| e.to_string())
 }
 
-/// Открыть файл или каталог внутри разрешённых корней и проверить именно открытое.
+/// Open a file or directory inside the allowed roots and check what was actually opened.
 pub fn open_checked(p: &str, base: &Path, kind: Kind) -> Result<(File, PathBuf), String> {
     ALLOWED.open_checked(p, base, kind)
 }
 
-/// Обычный файл из вывода rg внутри разрешённых корней (см. Roots::found_file).
+/// A regular file from rg output inside the allowed roots (see Roots::found_file).
 pub fn found_file(p: &str, base: &Path) -> Option<PathBuf> {
     ALLOWED.found_file(p, base)
 }
 
-/// Проверка без удержания дескриптора (для сообщений и разрешения путей в ответе).
+/// Check without keeping the descriptor (for messages and resolving paths in replies).
 pub fn check_path(p: &str, base: &Path, kind: Kind) -> Result<PathBuf, String> {
     open_checked(p, base, kind).map(|(_, real)| real)
 }
 
 const MAX_SKIP: u64 = 8 << 30;
 
-/// Текст файла: не больше limit байт с конца (в логах важен конец). Возвращает
-/// текст и номер строки, с которой он начинается (если начало пропущено).
+/// File text: at most limit bytes from the end (in logs the end matters). Returns
+/// the text and the line number it starts at (if the beginning was skipped).
 pub fn read_text(mut f: File, limit: u64) -> Result<(String, usize), String> {
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut first_line = 1;
     if size > limit {
-        // считаем переводы строк в пропущенной части, чтобы номера строк остались верными
+        // count newlines in the skipped part so that line numbers stay correct
         let skip = size - limit;
-        // Пропущенную часть читаем целиком (считаем строки), поэтому её размер
-        // ограничен, а NUL в ней — признак двоичного или разреженного файла
-        // (truncate -s 1T): иначе чтение «дыры» заняло бы минуты.
+        // The skipped part is read in full (to count lines), so its size
+        // is limited, and a NUL in it signals a binary or sparse file
+        // (truncate -s 1T): otherwise reading the "hole" would take minutes.
         if skip > MAX_SKIP {
             return Err(format!("file too large ({} GiB): its line numbers cannot be counted", size >> 30));
         }
@@ -415,7 +415,7 @@ pub fn read_text(mut f: File, limit: u64) -> Result<(String, usize), String> {
     }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if first_line > 1 {
-        // первая строка обрезана посередине: выбрасываем её
+        // the first line is cut in the middle: drop it
         if let Some(i) = text.find('\n') {
             text.drain(..=i);
             first_line += 1;
@@ -424,8 +424,8 @@ pub fn read_text(mut f: File, limit: u64) -> Result<(String, usize), String> {
     Ok((text, first_line))
 }
 
-/// Глобы-исключения для rg ставятся ПОСЛЕ глоба модели (у rg побеждает последний),
-/// окончательный фильтр — found_file на каждом найденном пути.
+/// Exclusion globs for rg go AFTER the model's glob (in rg the last one wins);
+/// the final filter is found_file on every path found.
 pub const RG_EXCLUDES: &[&str] = &[
     "!**/.git/**", "!**/node_modules/.cache/**", "!**/.ssh/**", "!**/.gnupg/**", "!**/secrets/**",
     "!**/.secrets/**", "!**/.env", "!**/.env.*", "!**/*.env", "!**/.envrc", "!**/*.pem", "!**/*.key",
@@ -433,7 +433,7 @@ pub const RG_EXCLUDES: &[&str] = &[
     "!**/.mcp.json", "!**/.claude/settings*", "!**/*.tfstate*", "!**/*.tfvars",
 ];
 
-/// Блок закрытого ключа до END (или до конца текста, если END отрезан).
+/// Private key block up to END (or to the end of the text if END was cut off).
 static PEM_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)(-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)").unwrap());
 
@@ -446,8 +446,8 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", "<redacted:private-key>"),
         (r"(?i)(://[^/\s:@]+):[^@\s/]+@", "$1:<redacted>@"),
         (
-            // Имя может иметь префикс через _ или -: GITHUB_TOKEN, DB_PASSWORD,
-            // AWS_SECRET_ACCESS_KEY, client-secret (\b перед TOKEN в API_TOKEN не срабатывает).
+            // The name may have a prefix joined by _ or -: GITHUB_TOKEN, DB_PASSWORD,
+            // AWS_SECRET_ACCESS_KEY, client-secret (\b before TOKEN in API_TOKEN does not match).
             r#"(?i)\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|private[_-]?key)["']?\s*[:=]\s*["']?)[^\s"',;]{8,}"#,
             "$1<redacted>",
         ),
@@ -457,12 +457,12 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
-/// Значения, похожие на токены и пароли, заменяются меткой. Применяется ко всему,
-/// что уходит в Qwen, и к тексту, по которому сверяются цитаты.
+/// Token- and password-like values are replaced with a label. Applied to everything
+/// sent to Qwen and to the text that quotes are checked against.
 pub fn mask_secrets(s: &str) -> String {
-    // Закрытый ключ — целиком, а не только строка BEGIN: файл с ключом может
-    // называться безобидно (deploy_key, жёсткая ссылка в проекте). Переводы строк
-    // сохраняются, чтобы номера строк не сдвинулись.
+    // The whole private key, not just the BEGIN line: a file with a key may
+    // have a harmless name (deploy_key, a hard link in the project). Newlines
+    // are kept so that line numbers do not shift.
     let mut out = if PEM_KEY.is_match(s) {
         PEM_KEY
             .replace_all(s, |c: &regex::Captures| {
@@ -515,7 +515,7 @@ mod tests {
         }
     }
 
-    /// Два корня во временном каталоге и файл снаружи обоих.
+    /// Two roots in a temporary directory and a file outside both.
     struct Fixture {
         base: PathBuf,
         a: PathBuf,
@@ -544,7 +544,7 @@ mod tests {
         assert!(e.starts_with("read denied") && e.contains("outside the allowed roots"), "{e}");
         let e = fx.roots.open_checked("sub/../../outside.txt", &fx.a, Kind::Any).err().unwrap();
         assert!(e.contains("no such path") || e.contains("outside the allowed roots"), "{e}");
-        // Уровнем ниже: сам дескриптор корня не выпускает за себя (RESOLVE_BENEATH).
+        // One level down: the root descriptor itself does not let anything escape it (RESOLVE_BENEATH).
         let root = fx.roots.dir(0).unwrap();
         assert!(root.open("../outside.txt").is_err());
         assert!(root.open(fx.base.join("outside.txt")).is_err(), "absolute paths must not resolve");
@@ -564,12 +564,12 @@ mod tests {
             assert!(fx.roots.found_file(p, &fx.a).is_none(), "{p}");
         }
         assert!(fx.roots.open_checked("etc-dir", &fx.a, Kind::Dir).is_err());
-        // Ядро тоже не переходит по ссылке наружу, даже если бы проверка путей пропустила.
+        // The kernel does not follow a symlink outward either, even if the path check let it through.
         let root = fx.roots.dir(0).unwrap();
         for p in ["abs-link", "rel-link", "etc-dir/passwd"] {
             assert!(root.open(p).is_err(), "{p}");
         }
-        // Ссылка внутри корня на запрещённое имя: проверяется настоящий путь.
+        // A symlink inside the root to a denied name: the real path is checked.
         std::os::unix::fs::symlink(".git/config", fx.a.join("innocent.txt")).unwrap();
         let e = fx.roots.open_checked("innocent.txt", &fx.a, Kind::File).err().unwrap();
         assert!(e.contains("path contains \".git\""), "{e}");
@@ -586,7 +586,7 @@ mod tests {
         let (_, real) = fx.roots.open_checked("result", &fx.a, Kind::Dir).unwrap();
         assert_eq!(real, fx.b.join("share"));
         assert_eq!(fx.roots.found_file("result/doc/README", &fx.a), Some(fx.b.join("share/doc/README")));
-        // сам корень
+        // the root itself
         let (_, real) = fx.roots.open_checked(".", &fx.a, Kind::Dir).unwrap();
         assert_eq!(real, fx.a);
         assert!(fx.roots.open_checked("main.rs", &fx.a, Kind::Dir).err().unwrap().starts_with("not a directory"));
@@ -622,7 +622,7 @@ mod tests {
         std::fs::remove_dir_all(&fx.base).ok();
     }
 
-    /// Регистр не обходит запреты (нечувствительные к регистру ФС).
+    /// Case does not bypass denials (case-insensitive filesystems).
     #[test]
     fn deny_ignores_case() {
         for p in ["/r/.GIT/config", "/r/.Ssh/x", "/r/Secrets/a.txt", "/r/.ENVRC", "/r/.Claude/Settings.local.json", "/r/x/.ENV.Local"] {
@@ -630,12 +630,12 @@ mod tests {
         }
         assert!(deny_name(Path::new("/r/.github/workflows/ci.yml")).is_none());
         assert!(deny_name(Path::new("/r/.claude/agents/a.md")).is_none());
-        // служебный каталог Claude Code в /tmp
+        // Claude Code service directory in /tmp
         assert!(deny_name(Path::new("/tmp/cc-daemon-1000/state.json")).is_some());
         assert!(deny_name(Path::new("/tmp/CC-Daemon-1000/x")).is_some());
     }
 
-    /// Жёсткая ссылка в /tmp на файл снаружи корня или на запрещённое имя не читается.
+    /// A hard link in /tmp to a file outside the root or to a denied name is not read.
     #[test]
     fn hardlink_in_tmp_is_refused() {
         let fx = fixture("hardlink");
@@ -650,12 +650,12 @@ mod tests {
             assert!(e.contains("other hard links"), "{p}: {e}");
             assert!(fx.roots.found_file(p, &fx.a).is_none(), "{p}");
         }
-        // обычный файл с одной ссылкой читается
+        // a regular file with a single link is readable
         assert!(fx.roots.open_checked("main.rs", &fx.a, Kind::File).is_ok());
         std::fs::remove_dir_all(&fx.base).ok();
     }
 
-    /// Разреженный файл: «дыра» не читается минутами ради подсчёта строк.
+    /// Sparse file: the "hole" is not read for minutes just to count lines.
     #[test]
     fn sparse_file_is_rejected_fast() {
         let fx = fixture("sparse");
@@ -672,7 +672,7 @@ mod tests {
         std::fs::remove_dir_all(&fx.base).ok();
     }
 
-    /// Блок закрытого ключа скрыт целиком, число строк то же.
+    /// A private key block is hidden entirely, the line count stays the same.
     #[test]
     fn private_key_body_is_masked() {
         let t = "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nQ2VydGlmaWNhdGU=\n-----END RSA PRIVATE KEY-----\nb\n";
@@ -680,9 +680,9 @@ mod tests {
         assert!(!m.contains("MIIEow") && !m.contains("Q2Vyd"), "{m}");
         assert_eq!(m.lines().count(), t.lines().count());
         assert!(m.starts_with("a\n") && m.ends_with("\nb\n"), "{m}");
-        // END отрезан (хвост лога): скрыто до конца текста
+        // END cut off (log tail): hidden up to the end of the text
         assert!(!mask_secrets("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r\n").contains("b3Bl"));
-        // ASCII-броня PGP: «PRIVATE KEY BLOCK»
+        // PGP ASCII armor: "PRIVATE KEY BLOCK"
         let pgp = "x\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGVfakeSECRETdata\n=AbCd\n-----END PGP PRIVATE KEY BLOCK-----\ny\n";
         let m = mask_secrets(pgp);
         assert!(!m.contains("fakeSECRET") && !m.contains("=AbCd"), "{m}");
@@ -691,8 +691,8 @@ mod tests {
         assert!(!mask_secrets("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGVfakeSECRET\n").contains("fakeSECRET"));
     }
 
-    /// Корни по умолчанию: каталог запуска (кроме /, $HOME и каталогов над ним),
-    /// свои каталоги qrun/qdigest всегда, QWEN_TOOLS_ROOTS заменяет, _EXTRA добавляет.
+    /// Default roots: the launch directory (except /, $HOME and directories above it),
+    /// qrun/qdigest's own directories always, QWEN_TOOLS_ROOTS replaces, _EXTRA adds.
     #[test]
     fn default_roots() {
         let base = std::env::temp_dir().join(format!("qt-defroots-{}", std::process::id()));
@@ -707,7 +707,7 @@ mod tests {
         let c = roots_from(&env_of(vec![("HOME", h.clone())]), Ok(proj.clone()), &tmp);
         assert!(c.note.is_none());
         let covered = |p: PathBuf| c.paths.iter().any(|r| p.starts_with(r));
-        // каталог запуска — корень (или лежит в другом корне: тестовый TMPDIR бывает внутри /tmp/claude-<uid>)
+        // the launch directory is a root (or lies inside another root: the test TMPDIR may be inside /tmp/claude-<uid>)
         assert!(c.paths.contains(&proj) || covered(proj.clone()), "{:?}", c.paths);
         assert!(covered(tmp.join("qrun")) && covered(tmp.join("qdigest")), "{:?}", c.paths);
         assert!(!c.paths.iter().any(|p| p == &home || p == Path::new("/")), "{:?}", c.paths);
@@ -733,8 +733,8 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// Без HOME (не задан или пуст) каталог запуска не становится корнем:
-    /// иначе им мог бы оказаться весь домашний каталог.
+    /// Without HOME (unset or empty) the launch directory does not become a root:
+    /// otherwise it could turn out to be the entire home directory.
     #[test]
     fn no_home_means_no_cwd_root() {
         let base = std::env::temp_dir().join(format!("qt-nohome-{}", std::process::id()));
@@ -751,8 +751,8 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// Общий каталог (как /tmp: sticky, открыт всем на запись) и каталог над
-    /// временным каталогом не становятся корнями.
+    /// A shared directory (like /tmp: sticky, writable by everyone) and a directory above
+    /// the temporary directory do not become roots.
     #[test]
     fn shared_tmp_is_not_a_root() {
         use std::os::unix::fs::PermissionsExt;
@@ -770,7 +770,7 @@ mod tests {
             assert!(!c.paths.contains(&cwd), "{cwd:?}: {:?}", c.paths);
             assert!(c.note.as_deref().is_some_and(|n| n.contains("not used as a root")), "{:?}", c.note);
         }
-        // настоящий /tmp
+        // the real /tmp
         if std::fs::metadata("/tmp").is_ok_and(|m| m.mode() & 0o1000 != 0) {
             let c = roots_from(&get, Ok(PathBuf::from("/tmp")), &tmp);
             assert!(!c.paths.contains(&PathBuf::from("/tmp")), "{:?}", c.paths);

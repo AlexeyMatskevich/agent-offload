@@ -55,18 +55,18 @@ function fromText(text) {
   let start = -1;
   for (let i = end - 1; i >= 0; i--) if (L[i] === 'codex') { start = i; break; }
   if (start < 0 && (tok >= 0 || /^OpenAI Codex v|^session id: /m.test(text))) {
-    // Лог codex exec без единого сообщения агента: прогон оборвался раньше ответа.
+    // A codex exec log with no agent message at all: the run stopped before answering.
     return { kind: 'text', text: null, complete: false, tokens: null, note: null };
   }
   if (start < 0) {
-    // Нет маркеров: это уже файл от -o (или чужой текст) — берём целиком.
+    // No markers: this is already a file from -o (or other text), take it whole.
     return { kind: 'plain', text: text.replace(/\n+$/, ''), complete: true, tokens: null, note: null };
   }
   const body = L.slice(start + 1, end).join('\n').replace(/\n+$/, '');
   const tokens = tok >= 0 ? (L[tok + 1] || '').trim() : null;
   let note = tok >= 0 ? null : 'no `tokens used` line: the run was cut off, this is the last intermediate message';
   if (tok >= 0) {
-    // В stdout+stderr ответ печатается второй раз после счётчика токенов (это stdout).
+    // In stdout+stderr the answer is printed a second time after the token counter (that copy is stdout).
     const tail = L.slice(tok + 2).join('\n').trim();
     if (tail && tail !== body.trim()) note = 'text after `tokens used` differs from the answer: check the log by hand';
   }

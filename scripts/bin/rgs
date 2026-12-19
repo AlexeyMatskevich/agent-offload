@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// rgs — rg с окном вокруг совпадения (в символах, не байтах), лимитами и итоговой строкой.
-// Шаблон и все флаги, кроме своих, передаются rg как есть (-i, -F, -e, -g, -t, -w, -P, -S ...).
-// Свои флаги: --ctx N (символов слева и справа, 80), --per-file N (совпадений на файл, 10),
-//             --max N (всего совпадений, 40).
-// -l/-c/--count-matches/--files/--json/-A/-B/-C: rgs не нужен, вызывается обычный rg.
-// (-L у rg — это --follow, его rgs обрабатывает сам.)
+// rgs — rg with a window around each match (in characters, not bytes), limits and a summary line.
+// The pattern and all flags except its own are passed to rg as is (-i, -F, -e, -g, -t, -w, -P, -S ...).
+// Own flags: --ctx N (characters on each side, 80), --per-file N (matches per file, 10),
+//             --max N (total matches, 40).
+// -l/-c/--count-matches/--files/--json/-A/-B/-C: rgs is not needed, plain rg is called.
+// (-L in rg is --follow; rgs handles it itself.)
 'use strict';
 const { spawn } = require('child_process');
 const readline = require('readline');
@@ -40,7 +40,7 @@ if (passthrough) {
   return;
 }
 
-const sortArgs = rgArgs.some(a => /^--sortr?(=|$)/.test(a)) ? [] : ['--sort=path']; // стабильный порядок: одинаковые лимиты дают одинаковый вывод
+const sortArgs = rgArgs.some(a => /^--sortr?(=|$)/.test(a)) ? [] : ['--sort=path']; // stable order: the same limits give the same output
 const rg = spawn('rg', ['--json', ...sortArgs, ...rgArgs], { stdio: ['ignore', 'pipe', 'inherit'] });
 rg.on('error', e => { console.error(`rgs: failed to start rg: ${e.message}`); process.exit(2); });
 process.stdout.on('error', e => { if (e.code === 'EPIPE') process.exit(0); throw e; });
@@ -57,16 +57,16 @@ rl.on('line', line => {
   const path = d.path.text ?? Buffer.from(d.path.bytes, 'base64').toString();
   let f = files.get(path);
   if (!f) { f = { total: 0, shown: 0, printedHeader: false }; files.set(path, f); fileOrder.push(path); }
-  if (f.shown >= perFile || shownTotal >= max) { f.total += d.submatches.length || 1; return; } // лимит исчерпан: только считаем
+  if (f.shown >= perFile || shownTotal >= max) { f.total += d.submatches.length || 1; return; } // limit reached: only count
   let buf = d.lines.text !== undefined ? Buffer.from(d.lines.text) : Buffer.from(d.lines.bytes, 'base64');
   { let e = buf.length; while (e > 0 && (buf[e - 1] === 10 || buf[e - 1] === 13)) e--; buf = buf.subarray(0, e); }
   const subs = d.submatches.length ? d.submatches : [{ start: 0, end: 0 }];
   f.total += subs.length;
-  // Окна по символам: переводим байтовые смещения в позиции символов строки.
+  // Character windows: convert byte offsets to character positions in the line.
   const chars = Array.from(buf.toString());
   const byteToChar = []; { let b = 0; chars.forEach((c, i) => { byteToChar[b] = i; b += Buffer.byteLength(c); }); byteToChar[b] = chars.length; }
   const toC = b => { while (byteToChar[b] === undefined && b > 0) b--; return byteToChar[b] ?? 0; };
-  // Склеиваем пересекающиеся окна в одной строке.
+  // Merge overlapping windows within one line.
   const wins = [];
   for (const s of subs) {
     if (f.shown >= perFile || shownTotal >= max) break;

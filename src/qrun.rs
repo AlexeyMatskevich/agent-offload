@@ -1,6 +1,6 @@
-//! qrun: выполнить команду (тесты, сборку, проверки), дождаться конца, сохранить
-//! полный лог и напечатать короткий итог. При падении — разбор лога через Qwen.
-//! Код выхода qrun равен коду выхода команды (124 — таймаут).
+//! qrun: run a command (tests, build, checks), wait for it to finish, save
+//! the full log and print a short summary. On failure, the log is analyzed by Qwen.
+//! qrun's exit code equals the command's exit code (124 means timeout).
 
 use crate::client::Error;
 use crate::digest::{FileRef, digest};
@@ -26,7 +26,7 @@ A single string after -- is run with bash -o pipefail -c.
 
 Logs: $QRUN_DIR (default $TMPDIR/qrun or /tmp/qrun)/<tag>/, plus last.log and prev.log.";
 
-/// Строки-итоги известных раннеров (node:test, vitest, jest, playwright, mocha, pytest, cargo, tsc).
+/// Summary lines of known runners (node:test, vitest, jest, playwright, mocha, pytest, cargo, tsc).
 static SUMMARY: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(?i)^\s*[#ℹ]\s*(tests|suites|pass|fail|cancelled|skipped|todo)\s+\d+",
@@ -41,13 +41,13 @@ static SUMMARY: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
-/// Самый долгий --timeout: неделя. Больше — почти наверняка опечатка.
+/// Longest --timeout: one week. Anything longer is almost certainly a typo.
 const MAX_TIMEOUT: u64 = 7 * 24 * 3600;
-/// Строки длиннее не держим в памяти целиком (в отчёт идёт начало строки).
+/// Longer lines are not kept in memory in full (the report gets the start of the line).
 const MAX_LINE_BYTES: usize = 64 << 10;
-/// Сколько последних байт прошлого лога берётся для сравнения строк ошибок.
+/// How many trailing bytes of the previous log are used to compare error lines.
 const PREV_LIMIT: u64 = 16 << 20;
-/// Итоги раннеров ищутся в последних строках лога.
+/// Runner summaries are searched for in the last lines of the log.
 const SUMMARY_WINDOW: usize = 400;
 
 struct Args {
@@ -59,8 +59,8 @@ struct Args {
     cmd: Vec<String>,
 }
 
-/// Разбор аргументов до запуска команды. Ok(None) — напечатать справку;
-/// Err — неверный аргумент (код 2).
+/// Parses arguments before running the command. Ok(None) means print help;
+/// Err means an invalid argument (exit code 2).
 fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
     let mut a = Args { tag: None, question: None, want: "auto", timeout: 0, tail: 0, cmd: Vec::new() };
     let mut i = 0;
@@ -104,8 +104,8 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
-/// Строки из `r` по одной (без «\n», не длиннее `max` байт, без цветов
-/// терминала): лог любого размера читается с постоянной памятью.
+/// Lines from `r` one at a time (without "\n", at most `max` bytes, without terminal
+/// colors): a log of any size is read in constant memory.
 fn for_each_line<R: BufRead>(mut r: R, max: usize, mut f: impl FnMut(&str)) {
     let mut line: Vec<u8> = Vec::new();
     let mut emit = |line: &[u8]| f(&strip_ansi(&String::from_utf8_lossy(line)));
@@ -134,7 +134,7 @@ fn for_each_line<R: BufRead>(mut r: R, max: usize, mut f: impl FnMut(&str)) {
     }
 }
 
-/// Что из лога идёт в отчёт.
+/// What from the log goes into the report.
 struct Scan {
     lines: usize,
     summary: Vec<String>,
@@ -142,12 +142,12 @@ struct Scan {
     tail: Vec<String>,
 }
 
-/// Один проход по логу: число строк, итоги раннеров из последних 400 строк,
-/// новые строки ошибок (по сравнению с `prev`) и последние `tail` строк.
+/// A single pass over the log: line count, runner summaries from the last 400 lines,
+/// new error lines (compared to `prev`) and the last `tail` lines.
 fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize) -> Scan {
     let mut errors = NewErrors::new(8);
     if let Some(mut p) = prev {
-        // От прошлого лога — только конец: начало обрезанной строки выбрасываем.
+        // Only the end of the previous log: drop the start of the truncated line.
         let len = p.metadata().map(|m| m.len()).unwrap_or(0);
         let skip = len.saturating_sub(PREV_LIMIT);
         let mut first = skip == 0;
@@ -182,9 +182,9 @@ fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize) -> Scan {
     Scan { lines: n, summary, errors, tail }
 }
 
-/// Ротация: last.log -> prev.log, last.log — ссылка на новый лог (копия удвоила
-/// бы место на диске; жёсткая ссылка не годится: в /tmp файл с nlink > 1 не
-/// читается). Не больше 10 логов на тег. Всё через дескриптор каталога.
+/// Rotation: last.log -> prev.log, last.log is a symlink to the new log (a copy would double
+/// disk usage; a hard link won't do: in /tmp a file with nlink > 1 cannot
+/// be read). At most 10 logs per tag. Everything goes through the directory descriptor.
 fn rotate(dir: &Private, log_name: &str) {
     if dir.exists("last.log") {
         let _ = dir.rename("last.log", "prev.log");
@@ -206,8 +206,8 @@ fn rotate(dir: &Private, log_name: &str) {
     }
 }
 
-/// Прошлый лог: prev.log — ссылка на лог того же каталога (или обычный файл,
-/// оставшийся от старых версий).
+/// Previous log: prev.log is a symlink to a log in the same directory (or a regular file
+/// left over from older versions).
 fn open_prev(dir: &Private) -> Option<std::fs::File> {
     let name = dir.link_target("prev.log").unwrap_or_else(|| "prev.log".into());
     dir.open_read(&name).ok()
@@ -226,8 +226,8 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     };
     let cmdline = cmd.join(" ");
-    // Без --tag: первые слова команды + короткий хеш каталога и всей команды,
-    // чтобы одинаковые «npm test» в разных проектах не сравнивались между собой.
+    // Without --tag: the first words of the command + a short hash of the directory and the whole command,
+    // so that identical "npm test" runs in different projects are not compared with each other.
     let tag = match tag {
         Some(t) => slug(&t),
         None => {
@@ -243,7 +243,7 @@ pub fn main(argv: Vec<String>) -> i32 {
             return 2;
         }
     };
-    // Имя с pid: два прогона с одним тегом в одну секунду не затрут друг друга.
+    // Name includes the pid: two runs with the same tag in the same second won't overwrite each other.
     let log_name = format!("{}-{}.log", stamp(), std::process::id());
     let log_path = dir.path.join(&log_name);
     let prev_path = dir.path.join("prev.log");
@@ -264,7 +264,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         c.args(&cmd[1..]);
         c
     };
-    // Своя группа процессов: по таймауту гасим всё дерево, а не только bash.
+    // Own process group: on timeout, kill the whole tree, not just bash.
     command.process_group(0).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log.try_clone().unwrap());
     let started = Instant::now();
     let (code, status_text, timed_out) = match command.spawn() {
@@ -327,7 +327,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         report.push("summary lines from the log:".into());
         report.extend(summary);
     }
-    // Без прошлого прогона сравнивать не с чем: строки ошибок показываем как есть.
+    // With no previous run there is nothing to compare against: show error lines as is.
     if fresh_total > 0 {
         report.push(if has_base {
             format!("error lines not seen in the previous run: {fresh_total}")
@@ -378,9 +378,9 @@ pub fn main(argv: Vec<String>) -> i32 {
     if timed_out { 124 } else { code }
 }
 
-/// Таймаут: TERM всей группе процессов, затем, если через 5 с в группе ещё кто-то
-/// жив (в том числе потомки, пережившие лидера), KILL всей группе. Сигналы —
-/// системным вызовом, без внешней программы kill.
+/// Timeout: TERM to the whole process group, then, if after 5 s anyone in the group is still
+/// alive (including descendants that outlived the leader), KILL the whole group. Signals are sent
+/// via a system call, without the external kill program.
 fn stop_group(child: &mut std::process::Child, pg: Option<Pid>) {
     let Some(pg) = pg else {
         let _ = child.kill();
@@ -389,7 +389,7 @@ fn stop_group(child: &mut std::process::Child, pg: Option<Pid>) {
     let _ = kill_process_group(pg, Signal::TERM);
     let grace = Instant::now() + Duration::from_secs(5);
     loop {
-        // Лидера забираем, иначе зомби держал бы группу «живой».
+        // Reap the leader, otherwise the zombie would keep the group "alive".
         let _ = child.try_wait();
         if test_kill_process_group(pg).is_err() {
             return;
@@ -406,8 +406,8 @@ fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
-/// Каталог логов тега: <QRUN_DIR или $TMPDIR/qrun или /tmp/qrun>/<tag>, оба уровня личные
-/// (0700, владелец — мы, не ссылка), иначе отказ с подсказкой.
+/// Tag's log directory: <QRUN_DIR or $TMPDIR/qrun or /tmp/qrun>/<tag>, both levels private
+/// (0700, owned by us, not a symlink), otherwise refuse with a hint.
 fn log_dir(tag: &str) -> Result<Private, String> {
     let root = std::env::var_os("QRUN_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| tmp_root().join("qrun"));
     log_dir_at(&root, tag)
@@ -419,8 +419,8 @@ fn log_dir_at(root: &Path, tag: &str) -> Result<Private, String> {
         return Err(format!("bad log directory {}; {fix}", root.display()));
     };
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    // Родителя (сам $TMPDIR или каталог из QRUN_DIR) создаём обычным образом:
-    // его выбрал пользователь. Всё ниже — через Dir.
+    // The parent ($TMPDIR itself or the directory from QRUN_DIR) is created the ordinary way:
+    // the user chose it. Everything below goes through Dir.
     if !parent.is_dir() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
@@ -440,18 +440,18 @@ mod tests {
         std::fs::create_dir_all(base.join("real")).unwrap();
         let d = log_dir_at(&base.join("qrun"), "tag").unwrap();
         assert!(d.path.ends_with("qrun/tag"));
-        // каталог логов — ссылка
+        // log directory is a symlink
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
         let e = log_dir_at(&base.join("link"), "tag").err().unwrap();
         assert!(e.contains("not a private directory") && e.contains("set TMPDIR"), "{e}");
-        // каталог открыт всем на запись
+        // directory is world-writable
         std::fs::set_permissions(base.join("real"), std::fs::Permissions::from_mode(0o777)).unwrap();
         let e = log_dir_at(&base.join("real"), "tag").err().unwrap();
         assert!(e.contains("writable by group or others") && e.contains("set TMPDIR"), "{e}");
-        // каталог тега внутри — ссылка
+        // tag directory inside is a symlink
         std::os::unix::fs::symlink(base.join("real"), base.join("qrun/evil")).unwrap();
         assert!(log_dir_at(&base.join("qrun"), "evil").is_err());
-        // каталог чужого пользователя (если такой найдётся рядом): отказ
+        // directory owned by another user (if one exists nearby): refused
         if let Some(n) = ["tmp", "nix", "usr", "etc"].into_iter().find(|n| {
             std::fs::symlink_metadata(Path::new("/").join(n)).is_ok_and(|m| m.is_dir() && std::os::unix::fs::MetadataExt::uid(&m) != crate::paths::uid())
         }) {
@@ -466,8 +466,8 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Нечисловой или огромный --timeout/--tail — код 2 до запуска команды,
-    /// а не молча выключенный таймаут или паника после запуска.
+    /// Non-numeric or huge --timeout/--tail: exit code 2 before running the command,
+    /// not a silently disabled timeout or a panic after it starts.
     #[test]
     fn bad_numbers_are_rejected_before_spawn() {
         for bad in [
@@ -487,8 +487,8 @@ mod tests {
         assert_eq!(main(v(&["--no-digest", "--timeout", "1.5", "--", "true"])), 2);
     }
 
-    /// last.log — ссылка на новый лог, а не копия; prev.log читается через
-    /// ссылку; отчёт строится проходом по логу без загрузки целиком.
+    /// last.log is a symlink to the new log, not a copy; prev.log is read through
+    /// the symlink; the report is built by a pass over the log without loading it whole.
     #[test]
     fn rotation_links_and_streaming_scan() {
         let base = std::env::temp_dir().join(format!("qt-rot-{}", std::process::id()));
@@ -515,14 +515,14 @@ mod tests {
         assert_eq!((s.errors.items[0].line, s.errors.items[0].text.as_str()), (2, "Error: brand new"));
         assert_eq!(s.summary, vec!["  4| Tests: 3 passed".to_string()]);
         assert_eq!(s.tail, vec!["  Tests: 3 passed".to_string(), "  last line".to_string()]);
-        // длинная строка в памяти обрезана
+        // a long line is truncated in memory
         let s = scan(d.open_read("20260101-000001-1.log").unwrap(), None, 5);
         assert_eq!(s.tail[2].len(), 2 + MAX_LINE_BYTES);
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// По таймауту гибнет вся группа, даже процесс, который игнорирует TERM
-    /// и пережил лидера группы.
+    /// On timeout the whole group dies, even a process that ignores TERM
+    /// and outlived the group leader.
     #[test]
     fn timeout_kills_survivors_of_the_group() {
         let base = std::env::temp_dir().join(format!("qt-kill-{}", std::process::id()));

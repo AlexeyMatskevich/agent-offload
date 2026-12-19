@@ -1,11 +1,11 @@
-//! MCP-сервер (stdio, JSON-RPC 2.0 построчно) для Claude Code и Codex:
+//! MCP server (stdio, line-delimited JSON-RPC 2.0) for Claude Code and Codex:
 //! qwen_digest, qwen_locate, qwen_status.
 //!
-//! Работает вне песочницы агента, поэтому:
-//! - только читает файлы и только в разрешённых корнях (paths.rs);
-//! - не запускает команд, кроме rg с фиксированными флагами (поиск в qwen_locate);
-//! - тесты и сборку агент запускает сам через qrun в своей песочнице, а сюда
-//!   передаёт путь к логу.
+//! Runs outside the agent's sandbox, so it:
+//! - only reads files, and only under the allowed roots (paths.rs);
+//! - runs no commands except rg with fixed flags (search in qwen_locate);
+//! - leaves tests and builds to the agent, which runs them via qrun in its own sandbox
+//!   and passes the log path here.
 
 use crate::client::{self, Error};
 use crate::digest::{FileRef, digest};
@@ -19,11 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
-// 2025-03-26 не заявляем: она требует принимать батчи JSON-RPC.
+// 2025-03-26 is not advertised: it requires accepting JSON-RPC batches.
 const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
 
-/// Не больше QWEN_MCP_CONCURRENCY (по умолчанию 2, по числу слотов сервера модели) вызовов,
-/// которые ходят к серверу модели, одновременно; остальные ждут в очереди.
+/// At most QWEN_MCP_CONCURRENCY (default 2, matching the model server's slots) calls
+/// that go to the model server run at once; the rest wait in a queue.
 static SLOTS: LazyLock<(Mutex<usize>, Condvar, usize)> = LazyLock::new(|| {
     let n = std::env::var("QWEN_MCP_CONCURRENCY").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(2);
     (Mutex::new(0), Condvar::new(), n)
@@ -50,13 +50,13 @@ impl Drop for Slot {
     }
 }
 
-/// Флаги отмены идущих вызовов по id запроса (notifications/cancelled).
+/// Cancel flags of in-flight calls by request id (notifications/cancelled).
 static INFLIGHT: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn instructions() -> String {
-    // Первая строка самодостаточна и короче 250 символов: Codex советует, чтобы первые
-    // 512 символов instructions были понятны сами по себе, а при поиске инструментов
-    // схем qwen модель может не видеть; английские слова — для поиска по ключевым словам.
+    // The first line is self-contained and under 250 chars: Codex advises that the first
+    // 512 chars of instructions make sense on their own, and with tool search the model
+    // may not see the qwen schemas; the English words are for keyword search.
     format!(
         "Qwen offload: qwen_digest answers a question about a large log or file (test/build failure, >300 lines) with verified quotes; qwen_locate runs a multi-step read-only code search (where X is handled, who calls it).
 A local model (server at {}) does the bulk reading so raw text stays out of your context. It is weaker than you: treat its answer as pointers with verified quotes, not as conclusions. If these tools' schemas are not loaded, find them with tool search for \"qwen\".
@@ -74,9 +74,9 @@ Reading the answer: each quote is marked [✓] (verbatim in the file), [≈ line
 }
 
 fn tools() -> Value {
-    // readOnlyHint: Codex в режиме Auto не спрашивает одобрения (в codex exec без него вызов
-    // отклоняется), Claude Code запускает такие вызовы параллельно. alwaysLoad: Claude Code
-    // не откладывает инструмент за поиск инструментов.
+    // readOnlyHint: Codex in Auto mode does not ask for approval (without it the call is
+    // rejected in codex exec), and Claude Code runs such calls in parallel. alwaysLoad: Claude Code
+    // does not defer the tool behind tool search.
     let ro = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     let meta = json!({"anthropic/alwaysLoad": true});
     json!([
@@ -113,7 +113,7 @@ fn text_result(text: String, is_error: bool) -> Value {
 
 fn call_tool(name: &str, a: &Value) -> Option<Value> {
     let err = |s: String| Some(text_result(s, true));
-    // Строку вместо массива принимаем как массив из одного пути.
+    // A string instead of an array is accepted as a one-path array.
     let strs = |k: &str| -> Vec<String> {
         match &a[k] {
             Value::String(s) => vec![s.clone()],
@@ -159,7 +159,7 @@ fn call_tool(name: &str, a: &Value) -> Option<Value> {
                     Err(e) => return err(e),
                 }
             }
-            // Одинаковые имена различаем полным путём: короткое имя спорно.
+            // Identical names are told apart by full path: a short name is ambiguous.
             let names: Vec<String> = files.iter().map(|f| f.display.clone()).collect();
             for f in files.iter_mut() {
                 if names.iter().filter(|n| **n == f.display).count() > 1 {
@@ -225,19 +225,19 @@ fn handle<W: Write>(msg: Value, out: &Mutex<W>) {
             let flag = Arc::new(AtomicBool::new(false));
             INFLIGHT.lock().unwrap().insert(key.clone(), flag.clone());
             client::set_cancel(Some(flag.clone()));
-            // qwen_status генерацию не запускает, ему слот не нужен.
+            // qwen_status does not start generation, so it needs no slot.
             let slot = if name == "qwen_status" { None } else { Slot::acquire(Duration::from_secs(90)) };
             let res = if name != "qwen_status" && slot.is_none() {
                 Ok(Some(text_result("The local model server is busy with other qwen calls (queued for over 90 s); retry later or do the task yourself.".into(), true)))
             } else {
-                // Паника внутри инструмента не должна ронять сервер и оставлять запрос без ответа.
+                // A panic inside a tool must not crash the server or leave the request unanswered.
                 std::panic::catch_unwind(|| call_tool(name, &params["arguments"]))
             };
             drop(slot);
             INFLIGHT.lock().unwrap().remove(&key);
             client::set_cancel(None);
             if flag.load(Ordering::Relaxed) {
-                // Отменённый запрос остаётся без ответа (cancellation в спецификации MCP).
+                // A cancelled request gets no response (cancellation in the MCP spec).
                 eprintln!("[qwen-mcp] {name} cancelled after {} ms", started.elapsed().as_millis());
                 return;
             }
@@ -257,9 +257,9 @@ fn handle<W: Write>(msg: Value, out: &Mutex<W>) {
                 }
             }
         }
-        // Ответы клиента (id без method): запросов клиенту сервер не шлёт, игнорируем.
+        // Client responses (id without method): the server sends no requests to the client; ignore.
         "" if msg.get("result").is_some() || msg.get("error").is_some() => {}
-        _ if id.is_none() => {} // уведомления: notifications/initialized и др.
+        _ if id.is_none() => {} // notifications: notifications/initialized etc.
         _ => reply(Err((-32601, format!("method not supported: {method}")))),
     }
 }
@@ -281,8 +281,8 @@ fn send_error<W: Write>(out: &Mutex<W>, code: i64, message: &str) {
     let _ = o.flush();
 }
 
-/// Цикл чтения запросов. Строка, которая не UTF-8, — ошибка разбора этой строки,
-/// а не конец ввода: выходим только по EOF или ошибке чтения.
+/// Request read loop. A non-UTF-8 line is a parse error for that line,
+/// not end of input: exit only on EOF or a read error.
 fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, out: Arc<Mutex<W>>) {
     let mut workers = Vec::new();
     let mut buf = Vec::new();
@@ -307,16 +307,16 @@ fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, out: Arc<Mutex<W>>
             }
         };
         if msg.is_array() {
-            // Батчи JSON-RPC не поддерживаем (заявленные версии их не требуют).
+            // JSON-RPC batches are not supported (the advertised versions do not require them).
             send_error(&out, -32600, "batch requests are not supported");
             continue;
         }
-        // Каждый запрос в своём потоке: долгий qwen_locate не держит ping и второй вызов.
+        // Each request in its own thread: a long qwen_locate does not block ping or a second call.
         let out = Arc::clone(&out);
         workers.push(std::thread::spawn(move || handle(msg, &out)));
         workers.retain(|w| !w.is_finished());
     }
-    // Клиент закрыл stdin: отменить идущие вызовы, дать им до 5 с дописать ответ и выйти.
+    // Client closed stdin: cancel in-flight calls, give them up to 5 s to finish replying, and exit.
     for f in INFLIGHT.lock().unwrap().values() {
         f.store(true, Ordering::Relaxed);
     }
@@ -330,7 +330,7 @@ fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, out: Arc<Mutex<W>>
 mod tests {
     use super::*;
 
-    /// Строка не в UTF-8 даёт ошибку разбора, а следующие запросы обрабатываются.
+    /// A non-UTF-8 line gives a parse error, and later requests are still processed.
     #[test]
     fn invalid_utf8_line_does_not_stop_the_server() {
         let input: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\xff\xfe\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n";

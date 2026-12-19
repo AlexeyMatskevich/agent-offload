@@ -29,12 +29,12 @@ printf '%s\n' "$out" | awk -v all="$all" -v w="$width" -v set=",$pids," '
       if (!all && index(set, "," par[i] ",")) { hidden[par[i]]++; continue }
       keep[++shown] = i
     }
-    # потомки глубже первого уровня: поднимаем счётчик до корня
+    # descendants below the first level: roll the counter up to the root
     for (i = 1; i <= n; i++) ppid_of[pid[i]] = par[i]
     for (p in hidden) { r = p; while (index(set, "," ppid_of[r] ",")) r = ppid_of[r]; if (r != p) { hidden[r] += hidden[p]; delete hidden[p] } }
     for (k = 1; k <= shown; k++) {
       i = keep[k]; s = line[i]
-      # обёртка Bash другого агента Claude Code: показать только её команду
+      # Bash wrapper of another Claude Code agent: show only its command
       if (s ~ /shell-snapshots\/snapshot-/ && (j = index(s, "&& eval '"'"'"))) { while ((t = index(substr(s, j + 9), "&& eval '"'"'"))) j += 8 + t; match(s, /^ *[0-9]+ +[0-9]+ +[^ ]+ /); s = substr(s, 1, RLENGTH) "[agent wrapper] " substr(s, j + 9) }
       if (length(s) > w) s = substr(s, 1, w) "…"
       printf "%s%s\n", s, (hidden[pid[i]] ? "  [+" hidden[pid[i]] " children]" : "")

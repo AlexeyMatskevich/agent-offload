@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Проверки rgs на синтетических файлах (кириллица, лимиты, проброс флагов).
+# rgs checks on synthetic files (Cyrillic, limits, flag pass-through).
 set -u; R="${BIN:-$(cd "$(dirname "$0")/../bin" && pwd)}/rgs"; D=$(mktemp -d); fail=0
 ok(){ if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 a=$(printf 'а%.0s' {1..100}); printf '%s ПУСТОЙ столбец %s\nкороткая пустая\n' "$a" "$a" > "$D/x.md"

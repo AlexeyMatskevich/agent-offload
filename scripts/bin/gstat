@@ -10,11 +10,11 @@ max=${GSTAT_MAX:-80}
 case "${1:-}" in -h|--help) sed -n "2,7p" "$0" | sed "s/^# \{0,1\}//"; exit 0 ;; esac
 g=(git -c core.quotePath=false)
 if [ "${1:-}" = "--show" ]; then shift; cmd=("${g[@]}" show --format= --numstat "$@"); else cmd=("${g[@]}" diff --numstat "$@"); fi
-# Сначала весь вывод git: при ошибке git — его код и его сообщение, без пустой сводки.
+# Capture all git output first: if git fails, its exit code and message, without an empty summary.
 out=$("${cmd[@]}") || exit $?
 printf '%s\n' "$out" | awk -F'\t' -v max="$max" '
   function newpath(p) {
-    # «a/{old => new}/f», «{ => sub}/f», «old => new», «"путь с кавычками"»
+    # a/{old => new}/f, { => sub}/f, old => new, "quoted path"
     gsub(/^"|"$/, "", p); gsub(/" => "/, " => ", p)
     if (match(p, /\{[^{}]* => [^{}]*\}/)) {
       nw = substr(p, RSTART + 1, RLENGTH - 2); sub(/^.* => /, "", nw)

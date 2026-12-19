@@ -1,5 +1,5 @@
-//! agent-offload: один бинарник, команда выбирается по имени ссылки (qrun, qdigest,
-//! qlocate, qwen-mcp) или первым аргументом (agent-offload run|digest|locate|mcp).
+//! agent-offload: a single binary; the command is chosen by the symlink name (qrun, qdigest,
+//! qlocate, qwen-mcp) or by the first argument (agent-offload run|digest|locate|mcp).
 
 mod client;
 mod digest;
@@ -36,8 +36,8 @@ fn exit_for(e: &client::Error) -> i32 {
     }
 }
 
-/// Числовое значение флага; нет значения или не число — None (вызывающий
-/// печатает usage и выходит с кодом 2, а не молча берёт значение по умолчанию).
+/// Numeric flag value; missing or non-numeric value gives None (the caller
+/// prints usage and exits with code 2 rather than silently using the default).
 pub fn num_arg<T: std::str::FromStr>(v: Option<&String>) -> Option<T> {
     v.and_then(|v| v.parse().ok())
 }
@@ -73,7 +73,7 @@ fn qdigest(argv: Vec<String>) -> i32 {
     let mut files = Vec::new();
     for p in rest {
         if p == "-" {
-            // Личный каталог $TMPDIR/qdigest (0700, не ссылка), файл 0600 create_new.
+            // Private directory $TMPDIR/qdigest (0700, not a symlink), file 0600 via create_new.
             let dir = match privdir::open_in(&privdir::tmp_root(), "qdigest", "set TMPDIR to a directory that only you can write, e.g. TMPDIR=$XDG_RUNTIME_DIR") {
                 Ok(d) => d,
                 Err(e) => {
@@ -146,7 +146,7 @@ fn qlocate(argv: Vec<String>) -> i32 {
         eprintln!("{QLOCATE_USAGE}");
         return 2;
     }
-    // Корень, который нельзя читать, — как путь у qdigest: код 2.
+    // A root that cannot be read is treated like a qdigest path: exit code 2.
     if let Err(e) = paths::check_path(&root, Path::new("/"), paths::Kind::Dir) {
         eprintln!("qlocate: {e}");
         return 2;
@@ -164,8 +164,8 @@ fn qlocate(argv: Vec<String>) -> i32 {
     }
 }
 
-/// Аргументы как строки; аргумент не в UTF-8 — Err с ним (код выхода 2), а не
-/// паника std::env::args().
+/// Arguments as strings; a non-UTF-8 argument gives Err with it (exit code 2) rather than
+/// a std::env::args() panic.
 fn utf8_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, std::ffi::OsString> {
     args.map(|a| a.into_string()).collect()
 }
@@ -211,8 +211,8 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Нечисловые значения флагов — код 2, а не молчаливое значение по умолчанию;
-    /// проверка идёт до обращения к файлам и к серверу модели.
+    /// Non-numeric flag values give exit code 2, not a silent default;
+    /// the check happens before touching files or the model server.
     #[test]
     fn bad_numbers_exit_2() {
         assert_eq!(qdigest(v(&["--lines", "1.5", "q", "/nonexistent-qt/f"])), 2);
@@ -222,13 +222,13 @@ mod tests {
         assert_eq!(qlocate(v(&["q", "--root"])), 2);
     }
 
-    /// Корень qlocate, который нельзя читать, — код 2, как путь у qdigest.
+    /// A qlocate root that cannot be read gives exit code 2, like a qdigest path.
     #[test]
     fn qlocate_bad_root_exits_2() {
         assert_eq!(qlocate(v(&["--root", "/nonexistent-qt-root", "where is x"])), 2);
     }
 
-    /// Аргумент не в UTF-8 не роняет программу.
+    /// A non-UTF-8 argument does not crash the program.
     #[test]
     fn non_utf8_argument_is_an_error() {
         let ok = utf8_args(["a", "b"].into_iter().map(std::ffi::OsString::from));

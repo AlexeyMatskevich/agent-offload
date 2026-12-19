@@ -240,7 +240,16 @@ this machine (`localhost`, `127.0.0.0/8`, `::1`). Otherwise run
 
 ## Setup for Codex
 
-In `~/.codex/config.toml`:
+The quickest way is `codex mcp add`:
+
+```sh
+codex mcp add qwen --env QWEN_TOOLS_ROOTS_EXTRA="$HOME/src" -- "$(command -v qwen-mcp)"
+```
+
+It writes the `[mcp_servers.qwen]` table and its `env` to
+`~/.codex/config.toml`. It has no flag for the timeout, so add
+`tool_timeout_sec = 300` to that table by hand (see below). The resulting
+table, if you prefer to write it yourself:
 
 ```toml
 [mcp_servers.qwen]

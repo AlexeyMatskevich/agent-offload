@@ -7,7 +7,7 @@
 BEGIN { uniq = ENVIRON["CQ_UNIQUE"] != "" }
 {
   line = $0
-  # [pid:MMDD/HHMMSS.us:LEVEL:path/file.cc:N] (Electron) или [pid:tid:MMDD/…:LEVEL:file.cc(N)] (Chromium)
+  # [pid:MMDD/HHMMSS.us:LEVEL:path/file.cc:N] (Electron) or [pid:tid:MMDD/…:LEVEL:file.cc(N)] (Chromium)
   if (match(line, /^\[[0-9]+(:[0-9]+)?:[0-9]+\/[0-9.]+:(INFO|WARNING|ERROR|VERBOSE[0-9]*):[^\]]*\] /)) {
     hlen = RLENGTH; hdr = substr(line, 2, hlen - 3)
     match(hdr, /:(INFO|WARNING|ERROR|VERBOSE[0-9]*):/); lvl = substr(hdr, RSTART + 1, RLENGTH - 2)

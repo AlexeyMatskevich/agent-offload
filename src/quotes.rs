@@ -1,19 +1,19 @@
-//! Сверка цитат: каждый «путь:строка — "дословный фрагмент"» из ответа Qwen
-//! проверяется по файлу и помечается [✓] / [≈ line N] / [✗ …]. Так ошибка
-//! маленькой модели видна сразу, а не после того, как умная модель на неё опёрлась.
+//! Quote check: each 'path:line — "verbatim fragment"' in a Qwen answer
+//! is checked against the file and marked [✓] / [≈ line N] / [✗ …]. This way a
+//! small model's mistake shows up at once, not after a smarter model relied on it.
 
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-/// Начало цитаты: путь:строка[-строка] — "   (или «, или `)
+/// Start of a quote: path:line[-line] — "   (or «, or `)
 static HEAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([\p{L}\p{N}_.@+~/()\[\]$,=-]+):(\d+)(?:[-–](\d+))?\s*[—–:-]{1,2}\s*(["«`])"#).unwrap()
 });
 static AFTER_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*($|[—–-]{1,2}\s|\[|[).,;]\s*($|[—–-]{1,2}\s))").unwrap());
-/// Пометки, которые модель написала сама (или которые ей подсказал текст файла):
-/// убираем до сверки, иначе «[✓]» от модели выглядел бы как проверенный.
+/// Marks the model wrote itself (or that the file text suggested to it):
+/// removed before checking, otherwise a "[✓]" from the model would look verified.
 static FAKE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\[\s*(✓|≈|✗)[^\]]*\]").unwrap());
 static TRUNC_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*…\[\+\d+ (chars|симв\.)\]$").unwrap());
 const MIN_QUOTE: usize = 10;
@@ -28,7 +28,7 @@ pub struct Stats {
 }
 
 struct Cite {
-    end: usize, // байтовая позиция сразу после закрывающей кавычки
+    end: usize, // byte position right after the closing quote
     file: String,
     from: Option<usize>,
     to: Option<usize>,
@@ -36,9 +36,9 @@ struct Cite {
     escaped: bool,
 }
 
-/// Цитаты в одной строке ответа. Конец цитаты — последняя закрывающая кавычка,
-/// за которой идёт конец строки, « — пояснение», пометка или следующая цитата:
-/// так переживают цитаты с кавычками внутри ("name" = "…";) без экранирования.
+/// Quotes in one answer line. A quote ends at the last closing quote mark
+/// followed by end of line, " — comment", a mark, or the next quote:
+/// so quotes with unescaped quote marks inside ("name" = "…";) survive.
 fn find_citations(line: &str) -> Vec<Cite> {
     let mut out = Vec::new();
     let mut offset = 0;
@@ -50,12 +50,12 @@ fn find_citations(line: &str) -> Vec<Cite> {
             "`" => '`',
             _ => '"',
         };
-        // Следующая цитата в той же строке ограничивает эту: конец ищем до неё.
+        // The next quote on the same line bounds this one: look for the end before it.
         let limit = HEAD.find(&line[q_start..]).map(|m| q_start + m.start()).unwrap_or(line.len());
         let mut end = None;
         for (i, ch) in line[q_start..limit].char_indices() {
             if ch == close && AFTER_OK.is_match(&line[q_start + i + ch.len_utf8()..]) {
-                end = Some(q_start + i); // берём последнюю подходящую
+                end = Some(q_start + i); // take the last matching one
             }
         }
         let Some(e) = end else { break };
@@ -84,7 +84,7 @@ fn norm(s: &str) -> String {
 
 static NUM_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d+\|\s?").unwrap());
 
-/// Модель иногда цитирует с префиксом нумерации «123| » или обрезает многоточием.
+/// The model sometimes quotes with a "123| " numbering prefix or cuts off with an ellipsis.
 fn clean_quote(q: &str, escaped: bool) -> String {
     let mut s = if escaped { q.replace("\\\"", "\"").replace("\\\\", "\\") } else { q.to_string() };
     s = NUM_PREFIX.replace(&s, "").into_owned();
@@ -95,9 +95,9 @@ fn clean_quote(q: &str, escaped: bool) -> String {
     norm(t)
 }
 
-/// Текст файла для сверки: прочитанный хвост (без цветов, с замаскированными
-/// секретами), номер его первой строки и число строк всего. Строки не
-/// раскладываются в вектор: в файле из одних переводов строк их десятки миллионов.
+/// File text for checking: the tail that was read (no colors, secrets
+/// masked), the number of its first line and the total line count. Lines are not
+/// split into a vector: a file of nothing but newlines has tens of millions of them.
 struct Text {
     first: usize,
     body: String,
@@ -111,7 +111,7 @@ impl Text {
         Text { first, body, total }
     }
 
-    /// Нормализованные строки a..=b (номера с 1), только из прочитанной части.
+    /// Normalized lines a..=b (1-based), only from the part that was read.
     fn window(&self, a: usize, b: usize) -> (usize, Vec<String>) {
         let lo = a.max(self.first);
         if b < lo {
@@ -120,14 +120,14 @@ impl Text {
         (lo, self.body.split('\n').skip(lo - self.first).take(b - lo + 1).map(norm).collect())
     }
 
-    /// Номер первой строки, где цитата есть целиком.
+    /// Number of the first line that contains the whole quote.
     fn find(&self, quote: &str) -> Option<usize> {
         let head = quote.split(' ').next().unwrap_or(quote);
         self.body.split('\n').position(|l| l.contains(head) && norm(l).contains(quote)).map(|i| i + self.first)
     }
 }
 
-/// resolve(путь из ответа) -> реальный путь. Возвращает текст с пометками и счётчики.
+/// resolve(path from the answer) -> real path. Returns the marked-up text and counters.
 pub fn verify(text: &str, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> (String, Stats) {
     verify_limited(text, resolve, 64 << 20)
 }
@@ -142,7 +142,7 @@ fn verify_limited(text: &str, resolve: &dyn Fn(&str) -> Option<PathBuf>, limit: 
             st.bad += 1;
             return "[✗ file not found]".into();
         };
-        // Номер, который не разобрался (переполнение) или равен 0, ни на что не указывает.
+        // A number that failed to parse (overflow) or is 0 points nowhere.
         let (Some(from), Some(to)) = (c.from.filter(|&n| n > 0), c.to) else {
             st.bad += 1;
             return "[✗ bad line number]".into();
@@ -151,7 +151,7 @@ fn verify_limited(text: &str, resolve: &dyn Fn(&str) -> Option<PathBuf>, limit: 
             st.bad += 1;
             return "[✗ quote shorter than 10 chars, not checked]".into();
         }
-        // Читаем так же, как файл видела модель: без цветов и с замаскированными секретами.
+        // Read the file the way the model saw it: no colors, secrets masked.
         let file = cache.entry(real.clone()).or_insert_with(|| {
             let (f, _) = crate::paths::open_checked(&real.to_string_lossy(), std::path::Path::new("/"), crate::paths::Kind::File).ok()?;
             let (text, first) = crate::paths::read_text(f, limit).ok()?;
@@ -162,7 +162,7 @@ fn verify_limited(text: &str, resolve: &dyn Fn(&str) -> Option<PathBuf>, limit: 
             return "[✗ file not readable]".into();
         };
         let n = file.total;
-        // Огромный диапазон «подтвердил» бы что угодно: сверяем тогда только первую строку.
+        // A huge range would "confirm" anything: then check only the first line.
         let to = if to < from || to - from > MAX_RANGE { from } else { to };
         if from > n {
             st.bad += 1;
@@ -172,7 +172,7 @@ fn verify_limited(text: &str, resolve: &dyn Fn(&str) -> Option<PathBuf>, limit: 
             st.bad += 1;
             return format!("[✗ line {from} is in the unread head of the file]");
         }
-        // Нужны только строки рядом с цитатой: from-3 ..= to+4.
+        // Only lines near the quote are needed: from-3 ..= to+4.
         let (lo, win) = file.window(from.saturating_sub(3), to + 4);
         let get = |i: usize| i.checked_sub(lo).and_then(|k| win.get(k));
         let hit = |i: isize| i >= 1 && get(i as usize).is_some_and(|l| l.contains(&quote));
@@ -181,7 +181,7 @@ fn verify_limited(text: &str, resolve: &dyn Fn(&str) -> Option<PathBuf>, limit: 
             st.ok += 1;
             return "[✓]".into();
         }
-        // Сначала целиком на соседней строке (сдвиг номера), потом перенос на несколько строк.
+        // First the whole quote on a neighboring line (shifted number), then across several lines.
         for d in 1..=3isize {
             for i in [from as isize - d, to as isize + d] {
                 if hit(i) {
@@ -276,8 +276,8 @@ mod tests {
         assert_eq!((st.total, st.ok, st.shifted, st.bad), (9, 5, 1, 3));
     }
 
-    /// Пометки, написанные моделью, снимаются в старом (русском) и новом виде;
-    /// хвост обрезанной длинной строки снимается в обоих видах.
+    /// Marks written by the model are stripped in the old (Russian) and new form;
+    /// the tail of a truncated long line is stripped in both forms.
     #[test]
     fn strips_old_and_new_marks() {
         let dir = std::env::temp_dir().join(format!("qt-marks-{}", std::process::id()));
@@ -301,8 +301,8 @@ mod tests {
         assert_eq!(clean_quote("alpha beta …[+120 симв.]", false), "alpha beta");
     }
 
-    /// Файл больше предела чтения: номера строк в хвосте настоящие, цитата
-    /// из непрочитанного начала помечается отдельно, а не «нет в файле».
+    /// File larger than the read limit: line numbers in the tail are real, a quote
+    /// from the unread head is marked separately, not as "not in file".
     #[test]
     fn tail_of_large_file_keeps_line_numbers() {
         let dir = std::env::temp_dir().join(format!("qt-tail-{}", std::process::id()));
@@ -319,7 +319,7 @@ mod tests {
             r#"big.log:2001 — "line number 02001 here""#,
         ]
         .join("\n");
-        // ~1000 байт с конца: примерно последние 40 строк
+        // ~1000 bytes from the end: roughly the last 40 lines
         let (out, st) = verify_limited(&t, &r, 1000);
         let lines: Vec<_> = out.lines().collect();
         assert!(lines[0].ends_with("[✓]"), "{}", lines[0]);
@@ -328,13 +328,13 @@ mod tests {
         assert!(lines[3].contains("found on line 1995"), "{}", lines[3]);
         assert!(lines[4].contains("[✗ file has only 2001 lines]") || lines[4].contains("[✗ text not in file]"), "{}", lines[4]);
         assert_eq!((st.total, st.ok, st.shifted, st.bad), (5, 1, 1, 3));
-        // тот же ответ при чтении целиком
+        // same answer when reading the whole file
         let (_, st) = verify(&t, &r);
         assert_eq!((st.ok, st.shifted, st.bad), (2, 1, 2));
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Номер строки, который не помещается в usize, или 0 — не строка 1.
+    /// A line number that does not fit in usize, or 0, is not line 1.
     #[test]
     fn bad_line_number_is_not_line_one() {
         let dir = std::env::temp_dir().join(format!("qt-badnum-{}", std::process::id()));

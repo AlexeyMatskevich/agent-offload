@@ -32,7 +32,7 @@ ddir=$(dirname -- "$dg")
 root=$(git -C "$ddir" rev-parse --show-toplevel 2>/dev/null) || root="$ddir"
 ingit=0; git -C "$root" rev-parse --git-dir >/dev/null 2>&1 && ingit=1
 
-# Путь источника из строки шапки (терпит CRLF и пробелы в пути).
+# Source path from the header line (tolerates CRLF and spaces in the path).
 srcpath() { printf '%s\n' "$1" | sed -n 's/\r$//; s/^<!-- source: \(.*[^ ]\) sha256=[0-9a-f]*\( blob=[0-9a-f]*\)\{0,1\} *-->$/\1/p'; }
 
 n=0

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bwait — блокирующее ожидание фонового прогона с коротким итогом. Только bash и coreutils.
+# bwait — blocking wait for a background run with a short summary. Only bash and coreutils.
 set -u
 USAGE='bwait start NAME [--dir DIR] -- command [arg…]
 bwait [NAME…] [--pid PID]… [--file PATH]… [--log FILE] [--until RE] [--fail RE]
@@ -31,7 +31,7 @@ the same command again; 2 = bad arguments. The first output line is always "bwai
 Job directory: $BWAIT_DIR, default ${TMPDIR:-/tmp}/bwait.'
 
 die() { echo "bwait: $*" >&2; exit 2; }
-# starttime процесса из /proc/PID/stat; зомби считается завершённым.
+# Process starttime from /proc/PID/stat; a zombie counts as finished.
 start_of() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s
   case $1 in Z|X) return 1 ;; esac; echo "${20}"; }
 DIR=${BWAIT_DIR:-${TMPDIR:-/tmp}/bwait}
@@ -51,10 +51,10 @@ if [ "${1:-}" = start ]; then
   fi
   rm -f "$b.code" "$b.pid"; : > "$b.log"; printf '%q ' "$@" > "$b.cmd"
   if [ $# -eq 1 ]; then set -- bash -o pipefail -c "$1"; fi
-  # Код пишется атомарно (tmp + mv), чтобы ожидалка не прочла пустой файл.
+  # The code is written atomically (tmp + mv) so the waiter never reads an empty file.
   setsid nohup bash -c 'code=0; "$@" || code=$?; echo "$code" > "$0.code.tmp"; mv "$0.code.tmp" "$0.code"' \
     "$b" "$@" >> "$b.log" 2>&1 < /dev/null &
-  jp=$!; echo "$jp $(start_of "$jp" || echo gone)" > "$b.pid"   # pid и starttime: защита от повтора PID
+  jp=$!; echo "$jp $(start_of "$jp" || echo gone)" > "$b.pid"   # pid and starttime: guard against PID reuse
   echo "bwait: started $name (pid $jp) · log $b.log · wait: bwait $name"
   exit 0
 fi
@@ -99,30 +99,30 @@ done
 declare -A pstart=()
 for p in "${pids[@]+"${pids[@]}"}"; do pstart[$p]=$(start_of "$p" || echo gone); done
 shopt -s extglob
-# Строка для вывода: без CR-прогресса (берётся последний кадр) и без ANSI-цветов.
+# Line for output: no CR progress (the last frame is kept) and no ANSI colors.
 clean() { local l=${1%$'\r'}; l=${l##*$'\r'}; printf '%s' "${l//$'\e'\[*([0-9;?])[A-Za-z]/}"; }
 cut_line() { local l; l=$(clean "$1"); [ ${#l} -le "$width" ] && printf '%s\n' "$l" || printf '%s…\n' "${l:0:width}"; }
 human() { local s=$1; [ "$s" -ge 60 ] && printf '%dm%02ds' $((s/60)) $((s%60)) || printf '%ds' "$s"; }
 size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
 last_line() { tail -n 1 "$1" 2>/dev/null | tr -d '\0'; }
-for f in "$log" "${files[@]+"${files[@]}"}" "$codefile"; do   # опечатка в пути = вечное ожидание
+for f in "$log" "${files[@]+"${files[@]}"}" "$codefile"; do   # a typo in the path = waiting forever
   [ -n "$f" ] && [ ! -e "$f" ] && [ ! -d "$(dirname -- "$f")" ] && echo "bwait: warning: no directory $(dirname -- "$f")" >&2
 done
 
-# Инкрементальный разбор лога: читаются только новые полные строки.
+# Incremental log parsing: only new complete lines are read.
 off=0; matched=0; failed=''; have_grep=0; command -v grep >/dev/null && have_grep=1
 [ $new = 1 ] && [ -n "$log" ] && off=$(size_of "$log")
 scan_log() {
   [ -n "$until_re$fail_re" ] && [ -n "$log" ] && [ -f "$log" ] || return 0
   local size chunk line; size=$(size_of "$log")
-  [ "$size" -lt "$off" ] && off=0          # лог пересоздан
+  [ "$size" -lt "$off" ] && off=0          # log was recreated
   [ "$size" -gt "$off" ] || return 0
-  # NUL заменяется пробелом: bash не хранит NUL, а число байт должно сойтись со смещением.
+  # NUL is replaced with a space: bash cannot hold NUL, and the byte count must match the offset.
   chunk=$(tail -c +$((off + 1)) "$log" | head -c $((size - off)) | tr '\0' ' '; echo x); chunk=${chunk%x}
   case $chunk in *$'\n'*) ;; *) return 0 ;; esac
   chunk=${chunk%$'\n'*}$'\n'
   off=$((off + $(printf '%s' "$chunk" | LC_ALL=C wc -c)))
-  if [ $have_grep = 1 ]; then              # быстрый путь; без grep — цикл bash ниже
+  if [ $have_grep = 1 ]; then              # fast path; without grep, the bash loop below
     if [ -n "$fail_re" ] && line=$(printf '%s' "$chunk" | grep -E -m1 -- "$fail_re"); then failed=$line; return 0; fi
     if [ -n "$until_re" ] && printf '%s' "$chunk" | grep -E -q -- "$until_re"; then matched=1; fi
     return 0
@@ -135,7 +135,7 @@ scan_log() {
 }
 
 pid_alive() { local p=$1 s; s=$(start_of "$p") || return 1; [ "$s" = "${pstart[$p]}" ]; }
-job_state() {  # 0 — есть код, 1 — идёт, 2 — исчезла без кода
+job_state() {  # 0 = has a code, 1 = running, 2 = gone without a code
   local b=$DIR/$1 p st; [ -s "$b.code" ] && return 0
   read -r p st < "$b.pid" 2>/dev/null || return 2
   if [ -n "${st:-}" ] && [ "$st" != gone ]; then [ "$(start_of "$p")" = "$st" ] && return 1
@@ -143,7 +143,7 @@ job_state() {  # 0 — есть код, 1 — идёт, 2 — исчезла б�
   sleep 0.3; [ -s "$b.code" ] && return 0; return 2
 }
 vanished=''
-check() {  # 0 — условие выполнено
+check() {  # 0 = condition met
   local need=0 ok=0 n p f st
   for n in "${names[@]+"${names[@]}"}"; do need=$((need+1)); job_state "$n"; st=$?
     if [ $st -eq 0 ]; then ok=$((ok+1)); elif [ $st -eq 2 ]; then vanished+="$n "; ok=$((ok+1)); fi; done
@@ -176,9 +176,9 @@ while :; do
   scan_log
 done
 
-# ---------- итог ----------
+# ---------- summary ----------
 el=$(human $(( $(date +%s) - t0 )))
-parse_code() {  # «exit N», «exit=N», «exit code: N», старые русские «код выхода: N»/«код N» или файл из одного числа; иначе пусто
+parse_code() {  # "exit N", "exit=N", "exit code: N", legacy Russian «код выхода: N»/«код N», or a file with a single number; otherwise empty
   local t; t=$(head -c 400 "$1" 2>/dev/null | tr -d '\r\0')
   if [[ $t =~ [Ee][Xx][Ii][Tt]([[:space:]]*[Cc][Oo][Dd][Ee])?[[:space:]:=]*(-?[0-9]+) ]]; then echo "${BASH_REMATCH[2]}"
   elif [[ $t =~ (К|к)од([[:space:]]+выхода)?[[:space:]:=]*(-?[0-9]+) ]]; then echo "${BASH_REMATCH[3]}"
@@ -186,7 +186,7 @@ parse_code() {  # «exit N», «exit=N», «exit code: N», старые рус�
 }
 code=''
 if [ -n "$codefile" ] && [ -e "$codefile" ]; then
-  for _ in 1 2 3 4 5 6 7 8 9 10; do   # файл мог быть уже создан, но ещё не дописан
+  for _ in 1 2 3 4 5 6 7 8 9 10; do   # the file may already exist but not be fully written yet
     code=$(parse_code "$codefile"); [ -n "$code" ] && break; sleep 0.3
   done
 fi

@@ -1,5 +1,5 @@
-//! digest: прочитать большие файлы/логи и вернуть короткий ответ с дословными
-//! цитатами «путь:строка — "фрагмент"», сверенными по файлу.
+//! digest: read large files/logs and return a short answer with verbatim
+//! quotes `path:line — "snippet"`, verified against the file.
 
 use crate::client::{self, Error};
 use crate::quotes;
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-// Короткие куски: маленькая модель на длинном контексте теряет точность
-// (Minions, Squeez). ~20K токенов на запрос.
+// Short chunks: a small model loses accuracy on long context
+// (Minions, Squeez). ~20K tokens per request.
 fn chunk_chars() -> usize {
     std::env::var("QWEN_CHUNK_CHARS").ok().and_then(|v| v.parse().ok()).unwrap_or(60_000)
 }
@@ -30,13 +30,13 @@ const EXAMPLE: &str = r#"Example answer (for the log test.log):
 - Assumption: the test is flaky; the log has a passing retry.
   test.log:205 — "ok 7 - saves draft on blur # retry 1""#;
 
-/// Ответ «ничего нет»: английский и старый русский (в старых логах и у модели по привычке).
+/// "Nothing found" answer: English and the legacy Russian "В тексте этого нет" (old logs, model habit).
 const NOT_FOUND: &str = "Not in the text.";
 fn is_not_found(t: &str) -> bool {
     t.starts_with("Not in the text") || t.starts_with("В тексте этого нет")
 }
 
-/// Ответ map-шага «в этом куске ничего нет»: NONE, старое НЕТ или «нет в тексте».
+/// Map-step answer "nothing in this chunk": NONE, the legacy "НЕТ", or a not-found answer.
 fn map_nothing(t: &str) -> bool {
     let word = t.trim_end_matches('.').to_uppercase();
     t.is_empty() || word == "NONE" || word == "НЕТ" || is_not_found(t)
@@ -61,7 +61,7 @@ Rules:
 }
 
 pub struct FileRef {
-    /// Как файл называется для модели и в цитатах.
+    /// How the file is named for the model and in quotes.
     pub display: String,
     pub real: PathBuf,
 }
@@ -76,10 +76,10 @@ struct Chunk {
     rows: Vec<String>,
 }
 
-/// Нумерованные строки файла. Если не влезает в бюджет — начало (20%) и конец (80%):
-/// в логах итог и ошибки обычно в конце. Возвращает строки, всего строк, пропуск.
+/// Numbered lines of the file. If it does not fit the budget: the start (20%) and the end (80%),
+/// since in logs the outcome and errors are usually at the end. Returns lines, total lines, gap.
 fn numbered(f: &FileRef, budget: usize) -> Result<(Vec<String>, usize, Vec<(usize, usize)>), String> {
-    // Открываем и проверяем именно открытый файл (подмена ссылки не проходит).
+    // Open the file and check the opened file itself (a swapped link does not pass).
     let (file, _) = open_checked(&f.real.to_string_lossy(), Path::new("/"), Kind::File)?;
     let (raw, first) = read_text(file, 64 << 20).map_err(|e| format!("{}: {e}", f.display))?;
     let text = mask_secrets(&strip_ansi(&raw));
@@ -87,7 +87,7 @@ fn numbered(f: &FileRef, budget: usize) -> Result<(Vec<String>, usize, Vec<(usiz
     if lines.last() == Some(&"") {
         lines.pop();
     }
-    // Если начало файла больше 64 МиБ пропущено, номера строк всё равно настоящие.
+    // If more than 64 MiB at the start of the file is skipped, line numbers are still real.
     let offset = first - 1;
     let n = lines.len();
     let cost = |l: &str| l.len().min(MAX_LINE) + 8;
@@ -195,7 +195,7 @@ pub fn digest(question: &str, files: &[FileRef], extra: &str, max_lines: usize) 
         let msgs = json!([sys, {"role": "user", "content": format!("{}{extra_block}\n\nQuestion: {question}", header(&chunks[0], 0, 1))}]);
         (call(msgs.clone(), answer_tokens, "final")?, Some(msgs))
     } else {
-        // map: из каждого куска только нужные цитаты (два потока — по числу слотов сервера модели).
+        // map: only the needed quotes from each chunk (two threads, matching the model server's slots).
         let n = chunks.len();
         let extracts: Vec<Mutex<Option<Result<String, Error>>>> = (0..n).map(|_| Mutex::new(None)).collect();
         let next = Mutex::new(0usize);
@@ -250,8 +250,8 @@ pub fn digest(question: &str, files: &[FileRef], extra: &str, max_lines: usize) 
         (same.len() == 1).then(|| same[0].real.clone())
     };
     let (mut text, mut st) = quotes::verify(&answer, &resolve);
-    // Маленькая модель иногда ставит ссылки без цитат: один повторный запрос
-    // с тем же префиксом (он в кэше сервера) обычно это чинит.
+    // A small model sometimes gives references without quotes: one retry
+    // with the same prefix (it is in the server cache) usually fixes it.
     if let Some(msgs) = final_msgs {
         if (st.total == 0 || st.bad > st.ok) && !is_not_found(&answer) {
             let mut m = msgs.as_array().unwrap().clone();
@@ -300,8 +300,8 @@ mod tests {
         assert!(is_not_found(NOT_FOUND));
     }
 
-    /// Формат из промпта и примера разбирается сверщиком; хвост обрезанной
-    /// длинной строки, который пишет numbered(), снимается при сверке.
+    /// The format from the prompt and the example is parsed by the verifier; the tail of a
+    /// truncated long line, written by numbered(), is stripped during verification.
     #[test]
     fn prompt_format_and_trunc_tail_verify() {
         let dir = std::env::temp_dir().join(format!("qt-digest-{}", std::process::id()));
@@ -321,7 +321,7 @@ mod tests {
         );
         let (out, st) = quotes::verify(&answer, &r);
         assert_eq!((st.total, st.ok, st.bad), (2, 2, 0), "{out}");
-        // Пример из промпта разбирается: четыре цитаты (файла нет, все [✗ file not found]).
+        // The example from the prompt parses: four quotes (no file, all [✗ file not found]).
         let (_, st) = quotes::verify(EXAMPLE, &|_| None);
         assert_eq!((st.total, st.bad), (4, 4));
         std::fs::remove_dir_all(&dir).ok();

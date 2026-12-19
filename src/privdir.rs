@@ -1,14 +1,14 @@
-//! Запись временных файлов (логи qrun, stdin qdigest) только в личный каталог.
+//! Temporary files (qrun logs, qdigest stdin) are written only to a private directory.
 //!
-//! Родительский каталог ($TMPDIR или /tmp) открывается как cap_std::fs::Dir,
-//! всё остальное — относительно него, без перехода по ссылкам:
-//! - каталог создаётся с правами 0700 и открывается с O_NOFOLLOW (ссылку,
-//!   подложенную в общий /tmp, не открываем);
-//! - владелец — текущий uid, у группы и остальных нет прав на запись; права
-//!   только на чтение (каталоги старых версий, 0755) закрываются через тот же
-//!   дескриптор, писать туда никто другой не мог;
-//! - файлы создаются как create_new (O_EXCL, ссылку не переходит) с правами 0600;
-//! - ротация — rename внутри того же Dir.
+//! The parent directory ($TMPDIR or /tmp) is opened as a cap_std::fs::Dir,
+//! everything else is relative to it, without following symlinks:
+//! - the directory is created with mode 0700 and opened with O_NOFOLLOW (a symlink
+//!   planted in the shared /tmp is not opened);
+//! - the owner is the current uid, group and others have no write permission; their
+//!   read-only access (directories from older versions, 0755) is removed through the same
+//!   descriptor, since nobody else could have written there;
+//! - files are created with create_new (O_EXCL, does not follow symlinks) with mode 0600;
+//! - rotation is a rename within the same Dir.
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, File, MetadataExt, OpenOptions, OpenOptionsExt};
@@ -24,19 +24,19 @@ pub struct Private {
     pub path: PathBuf,
 }
 
-/// Временный каталог процесса: $TMPDIR или /tmp.
+/// The process's temporary directory: $TMPDIR or /tmp.
 pub fn tmp_root() -> PathBuf {
     std::env::var_os("TMPDIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| "/tmp".into())
 }
 
-/// Личный каталог `name` внутри каталога `parent` (путь parent берётся с правами процесса).
+/// Private directory `name` inside directory `parent` (the parent path is accessed with the process's permissions).
 pub fn open_in(parent: &Path, name: &str, fix: &str) -> Result<Private, String> {
     let p = Dir::open_ambient_dir(parent, cap_std::ambient_authority()).map_err(|e| format!("cannot open {}: {e}", parent.display()))?;
     private_in(&p, parent, name, fix)
 }
 
-/// Личный каталог `name` внутри уже открытого `parent`. `fix` — подсказка, как
-/// исправить отказ (например, «set TMPDIR ...»).
+/// Private directory `name` inside an already opened `parent`. `fix` is a hint on how
+/// to fix a refusal (for example, "set TMPDIR ...").
 pub fn private_in(parent: &Dir, parent_path: &Path, name: &str, fix: &str) -> Result<Private, String> {
     let path = parent_path.join(name);
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
@@ -60,9 +60,9 @@ pub fn private_in(parent: &Dir, parent_path: &Path, name: &str, fix: &str) -> Re
         return Err(format!("{} is writable by group or others (mode {mode:o}); {fix}", path.display()));
     }
     if mode & 0o077 != 0 {
-        // Наш каталог, писать в него никто другой не мог: закрываем чтение для
-        // остальных. chmod идёт через /proc/self/fd открытого дескриптора, то есть
-        // ровно к этому inode, а не к пути, который могли подменить.
+        // Our directory, nobody else could have written to it: remove read access for
+        // others. chmod goes through /proc/self/fd of the open descriptor, that is,
+        // exactly to this inode, not to a path that could have been swapped.
         std::fs::set_permissions(format!("/proc/self/fd/{}", dir.as_raw_fd()), std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot chmod 700 {}: {e}; {fix}", path.display()))?;
         let m2 = dir.dir_metadata().map_err(|e| format!("{}: {e}", path.display()))?.mode() & 0o7777;
@@ -74,12 +74,12 @@ pub fn private_in(parent: &Dir, parent_path: &Path, name: &str, fix: &str) -> Re
 }
 
 impl Private {
-    /// Новый файл 0600: O_EXCL, ссылку на месте имени не переходит.
+    /// New file 0600: O_EXCL, does not follow a symlink in place of the name.
     pub fn create_new(&self, name: &str) -> io::Result<File> {
         self.dir.open_with(name, OpenOptions::new().write(true).create_new(true).mode(0o600).follow(FollowSymlinks::No))
     }
 
-    /// Открыть обычный файл каталога на чтение без перехода по ссылке.
+    /// Opens a regular file of the directory for reading without following symlinks.
     pub fn open_read(&self, name: &str) -> io::Result<std::fs::File> {
         let f = self.dir.open_with(name, OpenOptions::new().read(true).follow(FollowSymlinks::No).custom_flags(O_NONBLOCK))?;
         if !f.metadata()?.is_file() {
@@ -88,7 +88,7 @@ impl Private {
         Ok(f.into_std())
     }
 
-    /// Чтение файла из каталога без перехода по ссылке; не обычный файл — ошибка.
+    /// Reads a file from the directory without following symlinks; not a regular file is an error.
     #[cfg(test)]
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         let mut v = Vec::new();
@@ -96,19 +96,19 @@ impl Private {
         Ok(v)
     }
 
-    /// Ссылка `link` на файл `target` того же каталога (только имя, без «/»).
+    /// Symlink `link` to file `target` in the same directory (name only, no "/").
     pub fn symlink(&self, target: &str, link: &str) -> io::Result<()> {
         self.dir.symlink(target, link)
     }
 
-    /// Имя файла, на который указывает ссылка `link`, если это файл этого же
-    /// каталога (имя без «/»); иначе None.
+    /// Name of the file that symlink `link` points to, if it is a file in this same
+    /// directory (name without "/"); otherwise None.
     pub fn link_target(&self, link: &str) -> Option<String> {
         let t = self.dir.read_link(link).ok()?.into_os_string().into_string().ok()?;
         (!t.is_empty() && t != "." && t != ".." && !t.contains('/')).then_some(t)
     }
 
-    /// Есть ли такое имя (включая ссылку), без перехода по ссылке.
+    /// Whether such a name exists (including a symlink), without following symlinks.
     pub fn exists(&self, name: &str) -> bool {
         self.dir.symlink_metadata(name).is_ok()
     }
@@ -146,18 +146,18 @@ mod tests {
         let mut f = p.create_new("a.log").unwrap();
         io::Write::write_all(&mut f, b"hello\n").unwrap();
         assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(base.join("qrun/a.log")).unwrap()) & 0o777, 0o600);
-        // повторное создание того же имени — ошибка, а не перезапись
+        // creating the same name again is an error, not an overwrite
         assert!(p.create_new("a.log").is_err());
-        // имя, занятое ссылкой, не переходится ни при создании, ни при чтении
+        // a name taken by a symlink is not followed on either create or read
         std::os::unix::fs::symlink("/etc/passwd", base.join("qrun/evil.log")).unwrap();
         assert!(p.create_new("evil.log").is_err());
         assert!(p.read("evil.log").is_err());
         p.rename("a.log", "b.log").unwrap();
         assert_eq!(p.read("b.log").unwrap(), b"hello\n");
-        // вложенный каталог тега
+        // nested tag directory
         let t = private_in(&p.dir, &p.path, "tag", "fix").unwrap();
         assert!(t.path.ends_with("qrun/tag"));
-        // каталог 0755 (старые версии) закрывается до 0700
+        // a 0755 directory (older versions) is tightened to 0700
         std::fs::set_permissions(base.join("qrun"), std::fs::Permissions::from_mode(0o755)).unwrap();
         open_in(&base, "qrun", "fix").unwrap();
         assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(base.join("qrun")).unwrap()) & 0o777, 0o700);
@@ -167,25 +167,25 @@ mod tests {
     #[test]
     fn refuses_symlinked_or_shared_dir() {
         let base = scratch("bad");
-        // каталог-ссылка (как подложенный в общий /tmp)
+        // directory symlink (like one planted in the shared /tmp)
         std::fs::create_dir(base.join("elsewhere")).unwrap();
         std::fs::set_permissions(base.join("elsewhere"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(base.join("elsewhere"), base.join("qrun")).unwrap();
         let e = open_in(&base, "qrun", "set TMPDIR").err().unwrap();
         assert!(e.contains("not a private directory") && e.contains("set TMPDIR"), "{e}");
-        // ссылка на файл
+        // symlink to a file
         std::fs::write(base.join("target"), "x").unwrap();
         std::os::unix::fs::symlink(base.join("target"), base.join("q2")).unwrap();
         assert!(open_in(&base, "q2", "fix").is_err());
-        // каталог, открытый на запись всем
+        // world-writable directory
         std::fs::create_dir(base.join("shared")).unwrap();
         std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o777)).unwrap();
         let e = open_in(&base, "shared", "set TMPDIR").err().unwrap();
         assert!(e.contains("writable by group or others") && e.contains("set TMPDIR"), "{e}");
-        // группе на запись — тоже отказ
+        // group-writable is refused too
         std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(open_in(&base, "shared", "fix").is_err());
-        // и это не обычный файл
+        // and not a regular file
         assert!(open_in(&base, "target", "fix").is_err());
         assert!(open_in(&base, "..", "fix").is_err());
         std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o700)).unwrap();

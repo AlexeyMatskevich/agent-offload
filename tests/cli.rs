@@ -1,5 +1,5 @@
-//! Проверки собранного бинарника: то, что видно только снаружи процесса
-//! (закрытый stdout, аргументы не в UTF-8).
+//! Tests of the built binary: things visible only from outside the process
+//! (closed stdout, non-UTF-8 arguments).
 
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-offload");
 
-/// `qrun ... | head`: закрытый канал не роняет qrun, код выхода — код команды.
+/// `qrun ... | head`: a closed pipe does not crash qrun, exit code is the command's.
 #[test]
 fn closed_stdout_keeps_the_exit_code() {
     let dir = std::env::temp_dir().join(format!("qt-cli-epipe-{}", std::process::id()));
@@ -30,7 +30,7 @@ fn closed_stdout_keeps_the_exit_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Аргумент не в UTF-8: понятная ошибка и код 2, а не паника (код 101).
+/// Non-UTF-8 argument: a clear error and exit code 2, not a panic (code 101).
 #[test]
 fn non_utf8_argument_exits_2() {
     let bad = std::ffi::OsString::from_vec(vec![b'x', 0xff]);

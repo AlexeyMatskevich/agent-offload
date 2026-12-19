@@ -1,10 +1,10 @@
-//! Клиент локального сервера модели (OpenAI-совместимый /v1/chat/completions) на std::net.
-//! Подойдёт любой локальный сервер с этим API (например, llama.cpp llama-server).
-//! Если прямое соединение отклонено, а задан HTTP_PROXY на локальном адресе
-//! (прокси песочницы Claude Code), запрос повторяется через прокси: песочница
-//! пускает к адресу из QWEN_URL только так и только если команде это разрешено.
-//! Прокси на нелокальном адресе не используется: иначе при выключенном сервере
-//! модели текст файлов ушёл бы с машины.
+//! Client for the local model server (OpenAI-compatible /v1/chat/completions) on std::net.
+//! Any local server with this API works (for example, llama.cpp llama-server).
+//! If the direct connection is refused and HTTP_PROXY is set to a local address
+//! (the Claude Code sandbox proxy), the request is retried through the proxy: the sandbox
+//! lets traffic to the QWEN_URL address through only that way, and only if the command is allowed.
+//! A proxy on a non-local address is not used: otherwise, with the model server
+//! down, file text would leave the machine.
 
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 thread_local! {
-    /// Флаг отмены текущего вызова MCP (notifications/cancelled или закрытый stdin).
+    /// Cancel flag of the current MCP call (notifications/cancelled or closed stdin).
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
-/// Привязать флаг отмены к текущему потоку (и передать его дочерним потокам).
+/// Bind the cancel flag to the current thread (and pass it on to child threads).
 pub fn set_cancel(c: Option<Arc<AtomicBool>>) {
     CANCEL.with(|x| *x.borrow_mut() = c);
 }
@@ -29,13 +29,13 @@ pub fn cancelled() -> bool {
     CANCEL.with(|x| x.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
 }
 
-/// Адрес сервера модели, QWEN_URL. По умолчанию http://127.0.0.1:8090;
-/// у llama.cpp llama-server по умолчанию 8080.
+/// Model server address, QWEN_URL. Default http://127.0.0.1:8090;
+/// llama.cpp llama-server defaults to 8080.
 pub fn base_url() -> String {
     std::env::var("QWEN_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "http://127.0.0.1:8090".into())
 }
 
-/// host:port из QWEN_URL — для подсказок про allowed_domains песочницы.
+/// host:port from QWEN_URL, for hints about the sandbox's allowed_domains.
 pub fn host_port() -> String {
     let base = base_url();
     match parse_url(&base) {
@@ -44,24 +44,24 @@ pub fn host_port() -> String {
     }
 }
 
-/// QWEN_MODEL. Не задано — поля model в запросе нет: сервер с одной моделью
-/// (например, llama.cpp llama-server) отвечает своей.
+/// QWEN_MODEL. If unset, the request has no model field: a single-model server
+/// (for example, llama.cpp llama-server) answers with its own.
 fn model_env() -> Option<String> {
     std::env::var("QWEN_MODEL").ok().filter(|v| !v.is_empty())
 }
 
-/// Имя модели из последнего ответа сервера.
+/// Model name from the server's last response.
 static SERVED_MODEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Имя модели для строки статистики: QWEN_MODEL, иначе то, что назвал сервер.
+/// Model name for the stats line: QWEN_MODEL, otherwise what the server reported.
 pub fn model() -> String {
     model_env()
         .or_else(|| SERVED_MODEL.lock().ok().and_then(|m| m.clone()))
         .unwrap_or_else(|| "server default".into())
 }
 
-/// QWEN_START_HINT: как пользователю запустить сервер модели (например,
-/// «systemctl --user start llama-server»). Агентам — только как подсказка пользователю.
+/// QWEN_START_HINT: how the user starts the model server (for example,
+/// "systemctl --user start llama-server"). For agents, only as a hint to pass to the user.
 fn start_hint() -> String {
     match std::env::var("QWEN_START_HINT") {
         Ok(h) if !h.trim().is_empty() => format!(" ({})", h.trim()),
@@ -72,19 +72,19 @@ fn timeout() -> Duration {
     timeout_from(std::env::var("QWEN_TIMEOUT_MS").ok())
 }
 
-/// 0 и нечисло — значение по умолчанию: нулевой таймаут сокет не принимает
-/// (InvalidInput), и ошибка выглядела бы как «сервер недоступен».
+/// 0 or a non-number means the default: a socket does not accept a zero timeout
+/// (InvalidInput), and the error would look like "server unavailable".
 fn timeout_from(v: Option<String>) -> Duration {
     let ms = v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).unwrap_or(300_000);
     Duration::from_millis(ms)
 }
 
-/// Как часто чтение ответа проверяет флаг отмены.
+/// How often reading the response checks the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub enum Error {
-    /// Сервер не запущен или недоступен: стоит сказать, как его запустить.
+    /// The server is not running or unreachable: worth saying how to start it.
     Down(String),
     Other(String),
 }
@@ -173,8 +173,8 @@ fn exchange(connect: (&str, u16), request: &[u8]) -> std::io::Result<Resp> {
     let addr = format!("{}:{}", connect.0, connect.1);
     let mut s = TcpStream::connect(&addr)?;
     let deadline = std::time::Instant::now() + timeout();
-    // Читаем короткими ожиданиями: отменённый вызов MCP бросает запрос сразу
-    // (соединение закрывается), а не держит слот до конца генерации.
+    // Read with short waits: a cancelled MCP call drops the request at once
+    // (the connection is closed) instead of holding a slot until generation ends.
     s.set_read_timeout(Some(CANCEL_POLL))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
     s.write_all(request)?;
@@ -251,9 +251,9 @@ fn build(method: &str, target: &str, host: &str, extra: &[(String, String)], bod
     bytes
 }
 
-/// HTTP_PROXY для повтора запроса, только если прокси на этой машине
-/// (localhost, 127.0.0.0/8, ::1): так работает прокси песочницы Claude Code.
-/// Err(хост) — прокси задан, но не локальный: через него не идём.
+/// HTTP_PROXY for retrying the request, only if the proxy is on this machine
+/// (localhost, 127.0.0.0/8, ::1): this is how the Claude Code sandbox proxy works.
+/// Err(host): a proxy is set but not local; we do not go through it.
 fn local_proxy(raw: Option<String>) -> Result<Option<Url>, String> {
     let Some(p) = raw.filter(|p| !p.trim().is_empty()).and_then(|p| parse_url(p.trim())) else {
         return Ok(None);
@@ -301,7 +301,7 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                     return Err(Error::Down(format!("{e}; HTTP_PROXY ({host}) is not on this machine, so it is not used for the model server")));
                 }
                 _ if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                    // Сервер отвечает, но генерация не уложилась в QWEN_TIMEOUT_MS.
+                    // The server responds, but generation did not finish within QWEN_TIMEOUT_MS.
                     return Err(Error::Other(format!(
                         "the local model server did not answer within {} s (QWEN_TIMEOUT_MS); narrow the question or the files",
                         timeout().as_secs()
@@ -330,9 +330,9 @@ pub struct Reply {
     pub completion_tokens: u64,
 }
 
-/// Один запрос к модели. QWEN_EFFORT уходит как reasoning_effort без проверки (по умолчанию
-/// none; какие значения допустимы, решает сервер). Для пересказа и поиска
-/// думать не нужно: у сжимающей модели thinking скорее вредит.
+/// One request to the model. QWEN_EFFORT is sent as reasoning_effort unchecked (default
+/// none; the server decides which values are valid). Summarizing and searching
+/// need no thinking: for a compressing model, thinking tends to hurt.
 pub fn chat(messages: &Value, tools: Option<&Value>, max_tokens: u32, session: &str) -> Result<Reply, Error> {
     if cancelled() {
         return Err(Error::Other("call cancelled".into()));
@@ -386,8 +386,8 @@ mod tests {
         assert_eq!(dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde");
     }
 
-    /// Повтор через прокси — только через прокси на этой машине: иначе при
-    /// выключенном сервере модели текст файлов и пароль прокси ушли бы наружу.
+    /// Retry only through a proxy on this machine: otherwise, with the
+    /// model server down, file text and the proxy password would leave the machine.
     #[test]
     fn proxy_fallback_only_to_loopback() {
         for p in ["http://127.0.0.1:3128", "http://u:p@localhost:8888", "http://127.1.2.3:1", "http://[::1]:3128/"] {
@@ -400,7 +400,7 @@ mod tests {
         assert!(local_proxy(Some(String::new())).is_ok_and(|u| u.is_none()));
     }
 
-    /// QWEN_TIMEOUT_MS=0 не превращается в «сервер недоступен».
+    /// QWEN_TIMEOUT_MS=0 does not turn into "server unavailable".
     #[test]
     fn zero_timeout_means_default() {
         assert_eq!(timeout_from(Some("0".into())), Duration::from_secs(300));
@@ -409,12 +409,12 @@ mod tests {
         assert_eq!(timeout_from(Some("1500".into())), Duration::from_millis(1500));
     }
 
-    /// Отмена вызова обрывает запрос, который уже ждёт ответа сервера.
+    /// Cancelling a call aborts a request that is already waiting for the server's response.
     #[test]
     fn cancel_interrupts_request_in_flight() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        // сервер принимает соединение и молчит
+        // the server accepts the connection and stays silent
         let hold = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             std::thread::sleep(Duration::from_secs(5));

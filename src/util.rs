@@ -1,4 +1,4 @@
-//! Мелочи, общие для CLI и MCP.
+//! Small helpers shared by the CLI and MCP.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -6,13 +6,13 @@ use std::sync::LazyLock;
 static ANSI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\r([^\n]|$)").unwrap());
 
-/// Убрать цвета терминала и «перерисовки» через \r (прогресс-бары).
+/// Strip terminal colors and \r "redraws" (progress bars).
 pub fn strip_ansi(s: &str) -> String {
     ANSI.replace_all(s, |c: &regex::Captures| c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default())
         .into_owned()
 }
 
-/// Первые n символов (не байтов) строки.
+/// First n characters (not bytes) of a string.
 pub fn clip(s: &str, n: usize) -> String {
     match s.char_indices().nth(n) {
         Some((i, _)) => format!("{}…", &s[..i]),
@@ -20,7 +20,7 @@ pub fn clip(s: &str, n: usize) -> String {
     }
 }
 
-/// Строки, похожие на ошибку или падение теста.
+/// Lines that look like an error or a test failure.
 pub static ERRORISH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(error|errors|fail|failed|failing|failure|exception|panic|panicked|assert(ion)?|timeout|timed out|traceback|uncaught|unhandled|not ok)\b|[✗✘✖×]|\bERR!").unwrap()
 });
@@ -40,7 +40,7 @@ static MASKS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
-/// Маска для сравнения строк между прогонами: числа, время, хэши, временные пути.
+/// Mask for comparing lines across runs: numbers, times, hashes, temp paths.
 pub fn mask_volatile(line: &str) -> String {
     let mut s = line.to_string();
     for (re, to) in MASKS.iter() {
@@ -54,8 +54,8 @@ pub struct ErrLine {
     pub text: String,
 }
 
-/// Строки ошибок текущего лога, которых не было в базовом (по маске). Строки
-/// подаются по одной: лог не держится в памяти целиком.
+/// Error lines of the current log that were not in the baseline (by mask). Lines
+/// are fed one at a time: the log is never held in memory whole.
 #[derive(Default)]
 pub struct NewErrors {
     base: std::collections::HashSet<String>,
@@ -70,14 +70,14 @@ impl NewErrors {
         NewErrors { limit, ..Default::default() }
     }
 
-    /// Строка базового (прошлого) лога.
+    /// A line of the baseline (previous) log.
     pub fn add_base(&mut self, l: &str) {
         if ERRORISH.is_match(l) {
             self.base.insert(mask_volatile(l));
         }
     }
 
-    /// Строка номер `n` (с 1) текущего лога.
+    /// Line number `n` (1-based) of the current log.
     pub fn push(&mut self, n: usize, l: &str) {
         if !ERRORISH.is_match(l) {
             return;
@@ -109,7 +109,7 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "run".into() } else { out }
 }
 
-/// Время UTC как YYYYMMDD-HHMMSS без внешних библиотек.
+/// UTC time as YYYYMMDD-HHMMSS without external libraries.
 pub fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -126,7 +126,7 @@ pub fn stamp() -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Уникальная метка для session id (сервер модели держит разговор в слоте по нему).
+/// Unique tag for the session id (the model server keeps the conversation in a slot by it).
 pub fn run_id() -> String {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     format!("{}-{:x}", std::process::id(), n)
@@ -136,8 +136,8 @@ pub fn fmt_tok(n: u64) -> String {
     if n >= 1000 { format!("{:.1}K", n as f64 / 1000.0) } else { n.to_string() }
 }
 
-/// Строка в stdout. Закрытый канал (`| head`) не ошибка: println! паниковал бы
-/// (Rust игнорирует SIGPIPE), и код выхода команды потерялся бы.
+/// Line to stdout. A closed pipe (`| head`) is not an error: println! would panic
+/// (Rust ignores SIGPIPE), and the command's exit code would be lost.
 pub fn say(s: &str) {
     use std::io::Write;
     let mut o = std::io::stdout().lock();

@@ -1,5 +1,5 @@
-//! locate: Qwen сам ищет по каталогу (только чтение: search/read/list) и
-//! возвращает список «путь:строка — "фрагмент" — роль», сверенный по файлам.
+//! locate: Qwen searches a directory on its own (read-only: search/read/list) and
+//! returns a list of `path:line — "snippet" — role`, verified against the files.
 
 use crate::client::{self, Error};
 use crate::paths::{Kind, RG_EXCLUDES, check_path, found_file, mask_secrets, open_checked, read_text};
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 const MAX_TOOL_CHARS: usize = 12_000;
 const MAX_READ_LINES: usize = 250;
 const MAX_SHOWN_MATCHES: usize = 120;
-/// rg мог открыть FIFO, подложенный вместо файла после обхода каталога, и ждать
-/// писателя вечно; огромный вывод тоже не держим в памяти.
+/// rg could open a FIFO swapped in for a file after the directory walk and wait
+/// for a writer forever; huge output is not kept in memory either.
 const RG_TIMEOUT: Duration = Duration::from_secs(30);
 const RG_MAX_OUT: u64 = 4 << 20;
 
@@ -71,7 +71,7 @@ fn cap(s: String) -> String {
     }
 }
 
-/// Путь из вызова модели -> реальный путь внутри корня.
+/// Path from a model call -> real path inside the root.
 fn in_root(root: &Path, p: &str, kind: Kind) -> Result<PathBuf, String> {
     let real = check_path(if p.is_empty() { "." } else { p }, root, kind)?;
     if !real.starts_with(root) {
@@ -85,10 +85,10 @@ fn rg(args: &[String], cwd: &Path) -> Result<String, String> {
 }
 
 fn rg_within(args: &[String], cwd: &Path, timeout: Duration) -> Result<String, String> {
-    // QWEN_RG_DEFAULT задаёт сборка Nix (путь к rg в /nix/store), без обёртки-скрипта.
+    // QWEN_RG_DEFAULT is set by the Nix build (path to rg in /nix/store), no wrapper script.
     let bin = std::env::var("QWEN_RG").unwrap_or_else(|_| option_env!("QWEN_RG_DEFAULT").unwrap_or("rg").into());
-    // Конфиг rg пользователя (RIPGREP_CONFIG_PATH) может включать --follow,
-    // --no-ignore или --pre: отключаем, флаги задаём только мы.
+    // The user's rg config (RIPGREP_CONFIG_PATH) may enable --follow,
+    // --no-ignore or --pre: disable it, only we set the flags.
     let mut child = Command::new(bin)
         .arg("--no-config")
         .args(args)
@@ -99,8 +99,8 @@ fn rg_within(args: &[String], cwd: &Path, timeout: Duration) -> Result<String, S
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to run rg: {e}"))?;
-    // Читаем в потоках, чтобы rg не встал на полном канале. Сверх предела не берём:
-    // закрытый канал завершит rg (EPIPE).
+    // Read in threads so rg does not block on a full pipe. Nothing beyond the limit:
+    // the closed pipe terminates rg (EPIPE).
     let pipe = |r: Option<Box<dyn Read + Send>>, max: u64| {
         std::thread::spawn(move || {
             let mut v = Vec::new();
@@ -129,7 +129,7 @@ fn rg_within(args: &[String], cwd: &Path, timeout: Duration) -> Result<String, S
         return Err(format!("rg did not finish in {} s; narrow path/glob", timeout.as_secs()));
     };
     if out.len() as u64 >= RG_MAX_OUT {
-        // обрезано: последняя строка неполная
+        // truncated: the last line is incomplete
         out.truncate(out.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
         return Ok(String::from_utf8_lossy(&out).into_owned());
     }
@@ -139,9 +139,9 @@ fn rg_within(args: &[String], cwd: &Path, timeout: Duration) -> Result<String, S
     }
 }
 
-/// Строки `wanted` (номера с 1) файла, открытого через open_checked внутри корня
-/// поиска; читается не больше первых 16 МиБ. Остальные строки не хранятся: при
-/// совпадениях во многих больших файлах память не растёт с их размером.
+/// Lines `wanted` (1-based) of a file opened via open_checked inside the search
+/// root; at most the first 16 MiB are read. Other lines are not kept: with
+/// matches in many large files, memory does not grow with their size.
 fn checked_lines(p: &str, root: &Path, wanted: &BTreeSet<usize>) -> Option<HashMap<usize, String>> {
     let (f, real) = open_checked(p, root, Kind::File).ok()?;
     if !real.starts_with(root) {
@@ -163,17 +163,17 @@ fn checked_lines(p: &str, root: &Path, wanted: &BTreeSet<usize>) -> Option<HashM
     if v.is_empty() {
         return Some(HashMap::new());
     }
-    // Маскируем текстом целиком: блок ключа узнаётся по строке BEGIN выше совпадения.
+    // Mask the whole text: a key block is recognized by the BEGIN line above the match.
     let masked = mask_secrets(&v.join("\n"));
     drop(v);
     Some(masked.split('\n').enumerate().filter(|(i, _)| wanted.contains(&(i + 1))).map(|(i, l)| (i + 1, clip(l, 300))).collect())
 }
 
-/// Строки совпадений rg (с --null: «путь\0N:текст», контекст «путь\0N-текст»).
-/// rg открывает файлы сам и по ссылке на месте файла переходит: обычный при
-/// обходе файл можно подменить ссылкой наружу до того, как rg его откроет.
-/// Поэтому от rg берём только путь и номер строки, а текст — из файла, открытого
-/// через open_checked. Возвращает показанные строки и общее число совпадений.
+/// Match lines from rg (with --null: `path\0N:text`, context `path\0N-text`).
+/// rg opens files itself and follows a symlink in place of a file: a file that was
+/// regular during the walk can be swapped for a link outside before rg opens it.
+/// So from rg we take only the path and line number, and the text comes from a file
+/// opened via open_checked. Returns the shown lines and the total match count.
 fn matched_lines(out: &str, root: &Path, limit: usize) -> (Vec<String>, usize) {
     let mut items: Vec<Option<(&str, usize, char)>> = Vec::new();
     for l in out.lines() {
@@ -191,7 +191,7 @@ fn matched_lines(out: &str, root: &Path, limit: usize) -> (Vec<String>, usize) {
         }
         items.push(Some((p, n, sep)));
     }
-    // Какие строки каких файлов могут быть показаны (их не больше, чем строк в выводе rg).
+    // Which lines of which files may be shown (no more than there are lines in rg output).
     let mut wanted: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     for (p, n, _) in items.iter().flatten() {
         wanted.entry(p).or_default().insert(*n);
@@ -222,10 +222,10 @@ fn matched_lines(out: &str, root: &Path, limit: usize) -> (Vec<String>, usize) {
     (shown, total)
 }
 
-/// Пути из вывода rg (--files, --files-with-matches): всё, что попадает под
-/// запреты, не является обычным файлом или ведёт за корень по ссылке,
-/// выбрасываем. Проверка идёт через Dir корня (paths::found_file). Текст
-/// совпадений сюда не идёт: его даёт matched_lines.
+/// Paths from rg output (--files, --files-with-matches): anything that is
+/// denied, not a regular file, or leads outside the root via a link is
+/// dropped. The check goes through the root's Dir (paths::found_file). Match
+/// text does not go here: matched_lines provides it.
 fn filter_rg(out: &str, root: &Path) -> Vec<String> {
     let mut seen: HashMap<String, bool> = HashMap::new();
     out.lines()
@@ -235,7 +235,7 @@ fn filter_rg(out: &str, root: &Path) -> Vec<String> {
                 return true;
             }
             let path_part = l.split_once('\0').map(|(p, _)| p).unwrap_or(l);
-            // путь, который не разворачивается (удалён, подменён), отбрасываем
+            // drop a path that does not resolve (deleted, swapped)
             *seen
                 .entry(path_part.to_string())
                 .or_insert_with(|| found_file(path_part, root).is_some_and(|real| real.starts_with(root)))
@@ -244,8 +244,8 @@ fn filter_rg(out: &str, root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Глоб модели идёт ДО исключений: у rg побеждает последний подходящий глоб,
-/// так что «**/.env» от модели не перебьёт «!**/.env».
+/// The model's glob goes BEFORE the exclusions: in rg the last matching glob wins,
+/// so `**/.env` from the model cannot override `!**/.env`.
 fn push_globs(args: &mut Vec<String>, glob: &str) -> Result<(), String> {
     if !glob.is_empty() {
         if glob.contains("..") || glob.starts_with('/') {
@@ -259,12 +259,12 @@ fn push_globs(args: &mut Vec<String>, glob: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Сколько байт с конца файла читает инструмент read.
+/// How many bytes from the end of the file the read tool reads.
 const READ_LIMIT: u64 = 16 << 20;
 
-/// Строки start..=end файла для инструмента read. `text` — прочитанный хвост,
-/// начинающийся со строки `first`: номера строк считаются от начала файла,
-/// как у search; строки до `first` (файл больше 16 МиБ) не прочитаны.
+/// Lines start..=end of a file for the read tool. `text` is the tail that was read,
+/// starting at line `first`: line numbers count from the start of the file,
+/// as in search; lines before `first` (file over 16 MiB) were not read.
 fn read_range(name: &str, text: &str, first: usize, start: Option<u64>, end: Option<u64>) -> Result<String, String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let total = first - 1 + lines.len();
@@ -301,7 +301,7 @@ name: &str, a: &Value, root: &Path) -> String {
                 args.push("--ignore-case".into());
             }
             if a["files_only"].as_bool() == Some(true) {
-                // с --null имена файлов шли бы через \0 без переводов строк
+                // with --null, file names would be separated by \0 without newlines
                 args.retain(|x| x != "--null");
                 args.push("--files-with-matches".into());
             }
@@ -372,8 +372,8 @@ pub fn locate(question: &str, root: &str, paths: &[String], max_steps: usize) ->
     let (mut calls, mut tool_calls, mut prompt) = (0, 0, 0u64);
     let started = Instant::now();
     let mut answer = String::new();
-    // Общий срок вызова: в основном диалоге Claude Code вызов дольше 2 минут уходит
-    // в фон, у Codex свой tool_timeout_sec. По истечении — итоговый ход с тем, что есть.
+    // Overall call deadline: in the main Claude Code conversation a call longer than 2 minutes goes
+    // to the background, Codex has its own tool_timeout_sec. When it expires, a final turn with what we have.
     let budget = std::time::Duration::from_millis(std::env::var("QWEN_CALL_BUDGET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000));
     let mut force_last = false;
     let mut out_of_time = false;
@@ -389,7 +389,7 @@ pub fn locate(question: &str, root: &str, paths: &[String], max_steps: usize) ->
         let r = client::chat(&Value::Array(messages.clone()), if last { None } else { Some(&tools) }, 1500, &session)?;
         calls += 1;
         prompt += r.prompt_tokens;
-        // Близко к пределу контекста (128K): следующий ход — сразу итоговый.
+        // Close to the context limit (128K): the next turn is the final one.
         let near_limit = r.prompt_tokens > 90_000;
         let msg = r.message;
         let tcs = msg["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -444,8 +444,8 @@ pub fn locate(question: &str, root: &str, paths: &[String], max_steps: usize) ->
 mod tests {
     use super::*;
 
-    /// Находки ревью: путь с «-2024-12-» и глоб модели «*» не должны открывать секреты,
-    /// ссылка наружу корня не читается.
+    /// Review findings: a path with `-2024-12-` and the model's glob `*` must not expose secrets,
+    /// a link outside the root is not read.
     #[test]
     fn search_does_not_leak() {
         let base = std::env::temp_dir().join(format!("qt-leak-{}", std::process::id()));
@@ -480,9 +480,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Текст совпадения берётся не из вывода rg, а из файла, открытого через
-    /// open_checked: rg мог прочитать ссылку наружу, подложенную на место файла
-    /// между обходом и открытием (гонка давала утечку в ~10% вызовов).
+    /// Match text comes not from rg output but from a file opened via
+    /// open_checked: rg could have read a link outside swapped in for the file
+    /// between the walk and the open (the race leaked in ~10% of calls).
     #[test]
     fn match_text_comes_from_checked_file() {
         let base = std::env::temp_dir().join(format!("qt-rgrace-{}", std::process::id()));
@@ -497,18 +497,18 @@ mod tests {
         std::fs::write(root.join("a.txt"), "one\nMARK benign\n").unwrap();
         std::os::unix::fs::symlink(base.join("outside.txt"), root.join("l.txt")).unwrap();
         std::fs::write(root.join(".npmrc"), "MARK npmrc\n").unwrap();
-        // так выглядел бы вывод rg, прочитавшего подменённые файлы
+        // this is what output from rg that read the swapped files would look like
         let out = "a.txt\x002:MARK outside secret\n--\nl.txt\x001:MARK outside secret\n.npmrc\x001:MARK npmrc\na.txt\x001-one\nnope.txt\x001:x\nno-null-line\n";
         let (shown, total) = matched_lines(out, &root, 10);
         assert_eq!(shown, vec!["a.txt\x002:MARK benign".to_string(), "--".into(), "a.txt\x001-one".into()]);
         assert_eq!(total, 2);
-        // за пределом показа считаются только проверенные пути
+        // beyond the display limit only verified paths are counted
         assert_eq!(matched_lines(out, &root, 1).1, 2);
-        // ключ в файле с безобидным именем: тело ключа тоже скрыто
+        // a key in a file with an innocuous name: the key body is hidden too
         std::fs::write(root.join("deploy_note"), "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n").unwrap();
         let (shown, _) = matched_lines("deploy_note\x002:b3BlbnNzaC1rZXktdjEAAAAA\n", &root, 10);
         assert_eq!(shown, vec!["deploy_note\x002:<redacted>".to_string()]);
-        // живая гонка с настоящим rg: файл попеременно обычный и ссылка наружу
+        // live race with real rg: the file alternates between regular and a link outside
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (st, d, target) = (stop.clone(), root.clone(), base.join("outside.txt"));
         let t = std::thread::spawn(move || {
@@ -529,7 +529,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// FIFO на месте файла: rg ждал бы писателя вечно, вызов обрывается по сроку.
+    /// FIFO in place of a file: rg would wait for a writer forever; the call is cut off by the deadline.
     #[test]
     fn rg_has_a_deadline() {
         let base = std::env::temp_dir().join(format!("qt-rgfifo-{}", std::process::id()));
@@ -551,26 +551,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// read на файле больше 16 МиБ: номера строк от начала файла (как у search),
-    /// всего строк — по всему файлу, начало файла — понятная ошибка.
+    /// read on a file over 16 MiB: line numbers from the start of the file (as in search),
+    /// total lines over the whole file, the start of the file gives a clear error.
     #[test]
     fn read_numbers_lines_from_file_start() {
-        // хвост, начинающийся со строки 301629 (как у файла в 21 000 000 байт)
+        // a tail starting at line 301629 (as for a 21,000,000-byte file)
         let text: String = (301_629..301_640).map(|i| format!("line {i:08}")).collect::<Vec<_>>().join("\n");
         let out = read_range("big.txt", &text, 301_629, Some(301_630), Some(301_632)).unwrap();
         assert_eq!(out, "big.txt (lines 301630-301632 of 301639)\n301630| line 00301630\n301631| line 00301631\n301632| line 00301632");
-        // без start — с первой прочитанной строки
+        // without start: from the first line read
         assert!(read_range("big.txt", &text, 301_629, None, Some(301_629)).unwrap().contains("\n301629| line 00301629"));
         let e = read_range("big.txt", &text, 301_629, Some(1), Some(3)).err().unwrap();
         assert!(e.contains("lines before 301629") && e.contains("not read"), "{e}");
-        // обычный файл: как раньше
+        // regular file: as before
         let out = read_range("a.txt", "one\ntwo\nthree", 1, Some(2), None).unwrap();
         assert_eq!(out, "a.txt (lines 2-3 of 3)\n2| two\n3| three");
         assert!(read_range("a.txt", "one\ntwo", 1, Some(99), Some(u64::MAX)).unwrap().starts_with("a.txt (lines 2-2 of 2)"));
     }
 
-    /// Из файла с совпадениями хранятся только нужные строки, а маскировка
-    /// по-прежнему видит строку BEGIN выше совпадения.
+    /// From a file with matches only the needed lines are kept, and masking
+    /// still sees the BEGIN line above the match.
     #[test]
     fn checked_lines_keeps_only_wanted() {
         let base = std::env::temp_dir().join(format!("qt-wanted-{}", std::process::id()));
