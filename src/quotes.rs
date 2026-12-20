@@ -85,6 +85,14 @@ impl Selection {
 }
 
 impl Evidence {
+    pub fn next_id(&self) -> usize {
+        self.rows.len() + 1
+    }
+
+    pub fn discard_from(&mut self, id: usize) {
+        self.rows.truncate(id - 1);
+    }
+
     /// Add only text actually exposed to this model, after masking.
     pub fn add(&mut self, path: &str, line: usize, text: &str) -> usize {
         let path = match self.rows.last() {

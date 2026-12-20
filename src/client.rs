@@ -325,6 +325,14 @@ pub fn health() -> Result<Value, Error> {
     request("GET", "/health", None, &[])
 }
 
+/// Optional Basalt/llama.cpp endpoint. Only masked tool output is sent.
+pub fn token_count(text: &str) -> Option<usize> {
+    let body = json!({"content":text, "add_special":false, "parse_special":false});
+    let result = request("POST", "/tokenize", Some(&body.to_string()), &[]).ok()?;
+    let tokens = result["tokens"].as_array()?;
+    (!tokens.is_empty() || text.is_empty()).then_some(tokens.len())
+}
+
 pub struct Reply {
     pub message: Value,
     pub truncated: bool,

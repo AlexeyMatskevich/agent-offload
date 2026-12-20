@@ -9,7 +9,7 @@
 
 use crate::client::{self, Error};
 use crate::digest::{FileRef, digest};
-use crate::locate::locate;
+use crate::locate::{MAX_STEPS, locate};
 use crate::paths::{Kind, ROOTS, check_path, roots_note};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -92,7 +92,7 @@ fn tools() -> Value {
          "question": {"type": "string", "description": "What to find; the more specific the better (names, synonyms, what counts as a hit)."},
          "root": {"type": "string", "description": "Absolute path to the search root (usually the repository root)."},
          "paths": {"type": "array", "items": {"type": "string"}, "description": "Subdirectories of root to search first; a hint, not a restriction."},
-         "max_steps": {"type": "integer", "minimum": 2, "maximum": 15, "description": "Turn budget; default 8."}
+         "max_steps": {"type": "integer", "minimum": 2, "maximum": MAX_STEPS, "default": MAX_STEPS, "description": "Optional turn ceiling including the final answer. Finish as soon as evidence is sufficient."}
        }, "required": ["question", "root"], "additionalProperties": false},
        "annotations": ro, "_meta": meta},
       {"name": "qwen_status",
@@ -198,7 +198,13 @@ fn call_tool(name: &str, a: &Value) -> Option<Value> {
             if !Path::new(root).is_absolute() {
                 return err("root must be an absolute path".into());
             }
-            let steps = a["max_steps"].as_u64().unwrap_or(8).clamp(2, 15) as usize;
+            let steps = match a.get("max_steps") {
+                None => MAX_STEPS,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (2..=MAX_STEPS as u64).contains(&n) => n as usize,
+                    _ => return err(format!("max_steps must be an integer from 2 to {MAX_STEPS}")),
+                },
+            };
             Some(match locate(q, root, &strs("paths"), steps) {
                 Ok(o) => text_result(o.text, o.stats.incomplete() && o.stats.ok == 0),
                 Err(Error::Down(w)) => text_result(Error::Down(w).to_string(), true),
@@ -344,6 +350,19 @@ fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, out: Arc<Mutex<W>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locate_turn_ceiling_matches_runtime() {
+        let tools = tools();
+        let tool = tools.as_array().unwrap().iter().find(|v| v["name"] == "qwen_locate").unwrap();
+        let steps = &tool["inputSchema"]["properties"]["max_steps"];
+        assert_eq!(steps["maximum"], 200);
+        assert_eq!(steps["default"], 200);
+        for n in [json!(1), json!(201), json!("20")] {
+            let err = call_tool("qwen_locate", &json!({"root":"/","question":"q","max_steps":n})).unwrap();
+            assert!(err["content"][0]["text"].as_str().unwrap().contains("max_steps"));
+        }
+    }
 
     #[test]
     fn digest_requires_one_search_scope() {

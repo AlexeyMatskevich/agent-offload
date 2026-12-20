@@ -251,11 +251,29 @@ Ask about a behavior, handler or caller in the current project. The model
 chooses files and symbols to investigate. You can set `--root DIR` to start
 elsewhere or suggest subdirectories to try first. The read-only tools are
 `search` (ripgrep), `read` (numbered line ranges) and `list` (file names).
-The model can select up to 15 excerpts from `read` results. Duplicate calls
-are skipped. Search stops after `--steps` turns (default 8), 24 distinct
-tool calls, or two turns without new files or lines. A tool call printed as
-text gets one correction attempt when budget permits. The report flags
-limits and incomplete searches. Exit codes follow `qdigest`.
+The model can select up to 15 excerpts from `read` results. It can finish
+as soon as it finds sufficient evidence. `--steps` sets a safety ceiling
+of 2–200 model turns (default 200), including the final answer. A turn
+can contain several tool calls. New queries may continue after empty
+results. Duplicate calls are skipped. Two consecutive batches consisting
+entirely of duplicates trigger a final answer. A tool call printed as
+text gets one correction attempt when budget permits.
+
+The working prompt budget is 110,000 tokens. For smaller models reporting
+`max_context` through `/health`, the budget shrinks to leave 2,048 tokens
+for generation. Each turn uses the server's latest prompt count, including
+cached tokens. All tool results in a batch share the remaining space.
+Large results use `/tokenize` when available, with a conservative UTF-8
+byte estimate as fallback. The report separates peak prompt size from
+cumulative input across requests.
+
+Search returns full matching lines when they fit. On overflow it gives
+the model an index of file names and matching line numbers to narrow the
+search. The index can itself be partial. Reads default to 120 lines and
+accept larger explicit ranges. Only visible text receives evidence IDs.
+Local safety limits still apply (4 MiB of raw ripgrep output, 30 seconds
+per ripgrep invocation, 16 MiB per file read). The report flags limits
+and incomplete searches. Exit codes follow `qdigest`.
 
 ### Quote checks
 
@@ -295,7 +313,7 @@ an agent can ask `qwen_digest` with just these arguments.
   Optional arguments are `glob` (discovery only), `prefilter` (regex) and
   `max_lines` (3–60 excerpts, default 20).
 - `qwen_locate` accepts optional `paths` (subdirectories to try first) and
-  `max_steps` (2–15, default 8).
+  `max_steps` (2–200, default 200, including the final answer).
 
 The tools are annotated `readOnlyHint: true` and carry
 `_meta["anthropic/alwaysLoad"]`; the server's `instructions` tell the agent
@@ -304,8 +322,10 @@ when to use them and how to interpret the excerpts.
 - Each MCP process admits up to `QWEN_MCP_CONCURRENCY` calls (default 2).
   Other calls wait up to 90 s before a "busy" error. A digest may send two
   chunk requests concurrently. The backend manages its own queue.
-- `qwen_locate` stops at `QWEN_CALL_BUDGET_MS` (default 100 s) and returns what
-  it has found, marked as possibly incomplete.
+- Code search has a 10-minute budget by default. The search checks the
+  deadline between operations and then asks for a final answer using the
+  evidence gathered so far. The current operation and final answer can
+  extend past the deadline. MCP clients may impose their own timeouts.
 - `notifications/cancelled` stops a running call: a model request in flight
   is dropped within about a quarter of a second and its slot is freed. When
   stdin closes, running calls are cancelled the same way and the server exits
@@ -456,7 +476,7 @@ All are optional.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QWEN_URL` | `http://127.0.0.1:8090` | Model server base URL; only `http://`. `/v1/chat/completions` and `/health` are appended. |
+| `QWEN_URL` | `http://127.0.0.1:8090` | HTTP base URL for `/v1/chat/completions`, `/health` and optional `/tokenize`. |
 | `QWEN_MODEL` | unset | Sent as `model`. Unset: no `model` field, the server uses its loaded model (the stats line shows the name the server returns). |
 | `QWEN_EFFORT` | `low` | Shared `reasoning_effort` for both tasks. Basalt 0.3.14 with Qwen4 accepts `none` or `off` to disable thinking. |
 | `QWEN_DIGEST_EFFORT` | inherits `QWEN_EFFORT` | Overrides the shared level for `qrun`, `qdigest` and `qwen_digest`, including all chunks and final selection. |
@@ -464,7 +484,7 @@ All are optional.
 | `QWEN_TIMEOUT_MS` | `300000` | Read timeout of one model request; `0` or a non-number means the default. |
 | `QWEN_CHUNK_CHARS` | `60000` | `qdigest`: chunk size for map-reduce over large inputs. |
 | `QWEN_MAX_CHARS` | `1500000` | For known files, `qdigest` divides this source budget equally, including space for IDs. Over budget, it keeps the start and end and reports gaps. Discovery uses this and `QWEN_CHUNK_CHARS` to bound the selected passages. |
-| `QWEN_CALL_BUDGET_MS` | `100000` | `qlocate`: time budget, after which it answers with what it has. |
+| `QWEN_CALL_BUDGET_MS` | `600000` | Search budget in milliseconds for `qlocate` and `qwen_locate`. |
 | `QWEN_MCP_CONCURRENCY` | `2` | MCP server: calls that may talk to the model at once. |
 | `QWEN_TOOLS_ROOTS` | see below | Colon-separated directories that may be read; replaces the default roots. |
 | `QWEN_TOOLS_ROOTS_EXTRA` | unset | Colon-separated directories added to the roots (default or `QWEN_TOOLS_ROOTS`). |

@@ -30,8 +30,9 @@ Exit code: 3 - partial result or invalid selections, 69 - model server unavailab
 const QLOCATE_USAGE: &str = "qlocate [--root DIR] [--steps N] \"what to find\" [subdirs...]
 
 Search read-only inside the root (default current directory). Return up to
-15 source excerpts with model interpretations. The search stops after 24
-distinct tool calls or two turns without new files or lines.
+15 source excerpts with model interpretations. --steps sets the turn ceiling
+(2-200, default 200, including the final answer). Duplicate calls are skipped.
+Tool results share a working context of up to 110000 tokens.
 Exit code: 3 - partial result or invalid selections, 69 - model server unavailable.";
 
 fn exit_for(e: &client::Error) -> i32 {
@@ -161,7 +162,7 @@ fn show_digest(outcome: Result<digest::Outcome, client::Error>) -> i32 {
 
 fn qlocate(argv: Vec<String>) -> i32 {
     let mut root = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ".".into());
-    let mut steps = 8;
+    let mut steps = locate::MAX_STEPS;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < argv.len() {
@@ -180,6 +181,10 @@ fn qlocate(argv: Vec<String>) -> i32 {
                     eprintln!("qlocate: --steps needs a number\n{QLOCATE_USAGE}");
                     return 2;
                 };
+                if !(2..=locate::MAX_STEPS).contains(&n) {
+                    eprintln!("{QLOCATE_USAGE}");
+                    return 2;
+                }
                 steps = n;
             }
             "-h" | "--help" => {
@@ -265,7 +270,9 @@ mod tests {
     fn bad_numbers_exit_2() {
         assert_eq!(qdigest(v(&["--lines", "1.5", "q", "/nonexistent-qt/f"])), 2);
         assert_eq!(qdigest(v(&["q", "/nonexistent-qt/f", "-n"])), 2);
-        assert_eq!(qlocate(v(&["--steps", "ten", "q"])), 2);
+        for n in ["ten", "1", "201"] {
+            assert_eq!(qlocate(v(&["--steps", n, "q"])), 2);
+        }
         assert_eq!(qlocate(v(&["q", "--steps"])), 2);
         assert_eq!(qlocate(v(&["q", "--root"])), 2);
     }
