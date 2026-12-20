@@ -1,9 +1,9 @@
 # agent-offload
 
 Keep noisy command output on disk and get a short diagnostic report with
-`qrun`. Failed commands automatically get a Qwen digest. For an unresolved
-question about a saved log, use `qdigest`. For a multi-step search through
-code, use `qlocate`.
+`qrun`. Failed commands automatically get a Qwen digest. From the project
+directory, ask `qdigest` about the documentation or `qlocate` about the code.
+Both can start from the question alone.
 
 These tools use a local OpenAI-compatible model server such as
 [llama-server](#backend). The model selects evidence by ID. Rust supplies the
@@ -25,13 +25,22 @@ tools through the included MCP server.
 
 ## Commands
 
-One Rust binary, `agent-offload`; the command is picked by the name of the
-symlink it is started through (or by the first argument:
-`agent-offload run|digest|locate|mcp`).
+Start with what you already know. You can skip looking up files, measuring
+logs and guessing search terms.
+
+```sh
+qrun -- cargo test
+qdigest "What should F7 and Shift+F7 do when spell checking is off?"
+qlocate "Where does the editor handle spell checking shortcuts?"
+```
+
+The symlink name or the first argument to `agent-offload` selects the
+command (`run`, `digest`, `locate` or `mcp`).
 
 ```
 qrun [--tag NAME] [--question "question"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
-qdigest [--lines N] "question" file... | -
+qdigest [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] "question"
+qdigest [--lines N] [--prefilter REGEX] "question" file... | -
 qlocate [--root DIR] [--steps N] "what to find" [subdirs...]
 qwen-mcp            # MCP server (stdio): qwen_digest, qwen_locate, qwen_status
 ```
@@ -73,9 +82,36 @@ the number of cached input tokens over the total for that run.
 
 ### qdigest
 
-Answers a question about one or more files. Use `-` to save stdin in a
-private file. `--lines` or `-n` limits the number of excerpts (1–60, default
-20). The raw files stay on disk.
+`--lines` or `-n` limits the number of excerpts in either mode (1–60,
+default 20). The raw files stay on disk.
+
+#### Discover documents under a project root
+
+With just a question, `qdigest` searches the current directory. Use
+`--root DIR` to choose a different project. Qwen suggests search terms and a
+likely folder from the question, folder counts and an available README
+excerpt. Rust ranks passages across the project, including nearby text
+and headings. Qwen selects supporting excerpts, and Rust supplies paths
+relative to the root and original line numbers.
+
+By default, discovery looks for a top-level `README` and files ending in
+`.md`, `.mdx`, `.markdown`, `.rst`, `.adoc`, `.asciidoc`, `.org`, `.txt`, `.log`,
+`.jsonl`, `.csv` or `.tsv`. A positive relative glob such as `--glob '*.json'`
+replaces that file type selection. It still respects ripgrep's ignore rules
+and the server's path restrictions. An optional `--prefilter` regex boosts
+matching lines in the ranking.
+
+Discovery scans up to 8,192 files, with limits of 4 MiB per file and
+128 MiB for the scan. The report gives the file counts and flags limits.
+Only selected passages reach the model for the answer. Even when all
+listed files were scanned, the results cannot establish absence or give
+an exhaustive count.
+
+#### Ask about known files or stdin
+
+Pass the file paths directly when you already have them, for example
+`qdigest "Which assertion failed first?" /path/to/run.log`. Use `-` to save
+stdin in a private file. Omit `--root` and `--glob` in this mode.
 
 Long lines are split into overlapping excerpts of up to 360 Unicode characters.
 Each excerpt keeps the original physical line number. Large inputs are read
@@ -89,13 +125,36 @@ additional fragments of a long line. The omitted count covers validated
 selections beyond the cap. Unseen matches cannot be counted this way.
 The report identifies skipped input and incomplete passes.
 
-Exit codes are 0 for success, 3 for partial coverage or invalid selections,
-69 for an unreachable model server, 2 for bad arguments or a denied path,
-and 1 for other errors.
+For a specific rule in known documents, you can supply one case-insensitive
+Rust regex (up to 1024 UTF-8 bytes).
+
+```sh
+qdigest --prefilter 'undo|rollback' "What survives an undo after a copy?" editing.md history.md
+```
+
+The first pass searches masked physical lines in memory and sends Qwen
+matching paragraphs, their nearest preceding Markdown headings and up to
+two adjacent paragraphs on each side. Overlapping passages share IDs.
+The report shows the fraction of source excerpts sent. Citations still
+refer to the original files. A successful filtered answer can miss rules
+elsewhere. Omit the filter for counts, exhaustive lists and absence checks.
+
+The standard digest runs instead if any file has no match, the input has
+gaps, the selection covers everything or it exceeds one chunk. Common
+English and Russian requests for exhaustive results also skip filtering.
+If the first answer is empty, incomplete, invalid or lacks evidence from a
+file, the tool retries on the standard input. Both passes count toward usage.
+The usual file budgets still apply. Automatic `qrun` analysis uses no filter.
+
+In both modes exit codes are 0 for success, 3 for partial coverage or invalid
+selections, 69 for an unreachable model server, 2 for bad arguments or a
+denied path, and 1 for other errors.
 
 ### qlocate
 
-Searches read-only within the root (default current directory) using
+Ask about a behavior, handler or caller in the current project. The model
+chooses files and symbols to investigate. You can set `--root DIR` to start
+elsewhere or suggest subdirectories to try first. The read-only tools are
 `search` (ripgrep), `read` (numbered line ranges) and `list` (file names).
 The model can select up to 15 excerpts from `read` results. Duplicate calls
 are skipped. Search stops after `--steps` turns (default 8), 24 distinct
@@ -118,13 +177,30 @@ selection does not establish that a fact is absent.
 ### MCP server (`qwen-mcp`)
 
 JSON-RPC 2.0 over stdio, one message per line (protocol versions 2025-11-25,
-2025-06-18 and 2024-11-05; batches are not supported). Tools:
+2025-06-18 and 2024-11-05), without batches.
 
-| Tool | Arguments | What it does |
+| Tool | Minimum arguments | What it does |
 |---|---|---|
-| `qwen_digest` | `question`, `paths` (absolute), `max_lines` (3-60, default 20) | `qdigest` on files inside the allowed roots |
-| `qwen_locate` | `question`, `root` (absolute), `paths` (subdirectories to try first), `max_steps` (2-15, default 8) | `qlocate` in `root` |
+| `qwen_digest` | `question`, `root` | Find relevant documents and logs in the project |
+| `qwen_digest` | `question`, `paths` | Answer from specific files, such as a saved log |
+| `qwen_locate` | `question`, `root` | Trace behavior through the code |
 | `qwen_status` | none | model server health and the allowed roots |
+
+Use absolute paths for the project root and for known files. For instance,
+an agent can ask `qwen_digest` with just these arguments.
+
+```json
+{
+  "root": "/home/you/src/editor",
+  "question": "What should F7 and Shift+F7 do when spell checking is off?"
+}
+```
+
+- `qwen_digest` takes exactly one of `root` or a nonempty `paths` array.
+  Optional arguments are `glob` (discovery only), `prefilter` (regex) and
+  `max_lines` (3–60 excerpts, default 20).
+- `qwen_locate` accepts optional `paths` (subdirectories to try first) and
+  `max_steps` (2–15, default 8).
 
 The tools are annotated `readOnlyHint: true` and carry
 `_meta["anthropic/alwaysLoad"]`; the server's `instructions` tell the agent
@@ -149,7 +225,7 @@ You need a local OpenAI-compatible chat-completions server with tool calling
 (for `qlocate`/`qwen_locate`), reachable over plain `http://`. The default
 address is `http://127.0.0.1:8090`; set `QWEN_URL` for another one (for
 example `http://127.0.0.1:8080` for llama.cpp's `llama-server`). `ripgrep`
-must be installed for `qlocate`.
+must be installed for `qlocate` and project discovery with `qdigest`.
 
 ### Nix flake
 
@@ -292,13 +368,13 @@ All are optional.
 | `QWEN_LOCATE_EFFORT` | inherits `QWEN_EFFORT` | Overrides the shared level for every `qlocate` and `qwen_locate` turn. |
 | `QWEN_TIMEOUT_MS` | `300000` | Read timeout of one model request; `0` or a non-number means the default. |
 | `QWEN_CHUNK_CHARS` | `60000` | `qdigest`: chunk size for map-reduce over large inputs. |
-| `QWEN_MAX_CHARS` | `1500000` | `qdigest`: approximate source budget shared equally across files, including space for IDs. Over budget, keeps the start and end and reports gaps. |
+| `QWEN_MAX_CHARS` | `1500000` | For known files, `qdigest` divides this source budget equally, including space for IDs. Over budget, it keeps the start and end and reports gaps. Discovery uses this and `QWEN_CHUNK_CHARS` to bound the selected passages. |
 | `QWEN_CALL_BUDGET_MS` | `100000` | `qlocate`: time budget, after which it answers with what it has. |
 | `QWEN_MCP_CONCURRENCY` | `2` | MCP server: calls that may talk to the model at once. |
 | `QWEN_TOOLS_ROOTS` | see below | Colon-separated directories that may be read; replaces the default roots. |
 | `QWEN_TOOLS_ROOTS_EXTRA` | unset | Colon-separated directories added to the roots (default or `QWEN_TOOLS_ROOTS`). |
 | `QWEN_START_HINT` | unset | Text added to "model server is not reachable" errors, telling the user how to start it (e.g. `systemctl --user start llama-server`). Agents are told not to start it themselves. |
-| `QWEN_RG` | `rg` on `PATH` (the Nix build bakes in ripgrep's store path) | ripgrep binary for `qlocate`. |
+| `QWEN_RG` | `rg` on `PATH` (the Nix build bakes in ripgrep's store path) | ripgrep binary for `qlocate` and `qdigest` discovery. |
 | `QRUN_DIR` | `$TMPDIR/qrun` or `/tmp/qrun` | `qrun` log directory. |
 | `TMPDIR` | `/tmp` | Parent of the private `qrun` and `qdigest` directories. |
 | `HTTP_PROXY` / `http_proxy` | unset | Used only when the direct connection to the model server is refused or unreachable, and only if the proxy is on this machine (sandbox proxies). A remote proxy is never used. |
@@ -338,8 +414,8 @@ The MCP server runs outside the agent's sandbox with your user's rights, so it
 restricts itself:
 
 - **Read-only.** It never writes files and runs no commands except `rg` with a
-  fixed set of flags and `--no-config` (inside `qwen_locate`). Builds and tests
-  stay in the agent's own sandbox.
+  fixed set of flags and `--no-config` for code search and document discovery.
+  Builds and tests stay in the agent's own sandbox.
 - **Beneath-root resolution.** Each root is opened once as a directory
   (`cap-std`); every file is opened relative to its root, and the kernel
   (`openat2` with `RESOLVE_BENEATH`) refuses to leave the root through `..` or
@@ -368,12 +444,12 @@ restricts itself:
   `GITHUB_TOKEN=...` or `DB_PASSWORD: ...`
   (values of 8 characters or more). Masking is pattern-based and best-effort:
   keep real secrets outside the allowed roots.
-- **Size limits.** At most the last 64 MiB of a file are read, with line
-  numbers still counted from the start. `qlocate` reads less: its `read` tool
-  sees the last 16 MiB (numbered from the start of the file; earlier lines are
-  refused with an error), and its `search` results show text only from the
-  first 16 MiB of each file. Binary files (NUL bytes) and files whose
-  skipped part is over 8 GiB are refused.
+- **Size limits.** For known files, `qdigest` reads at most the last 64 MiB,
+  with line numbers still counted from the start. Discovery skips files
+  larger than 4 MiB. In `qlocate`, `read` sees the last 16 MiB and keeps
+  original line numbers. Earlier lines return an error. The `search` tool
+  shows text only from the first 16 MiB of each file. Binary files (NUL
+  bytes) and files whose skipped part is over 8 GiB are refused.
 - **Private write directories.** `qrun` and `qdigest -` write only into a
   private directory (`0700`, owned by you, opened without following links);
   files are created exclusively with mode `0600`, and log rotation is a rename
@@ -392,7 +468,7 @@ is in its header comment.
 | Command | What it does |
 |---|---|
 | `bwait` | Blocking wait for a run started elsewhere: a `.done` file (`--file`, `--code-file`), a log line (`--log L --until RE`, `--fail RE`), a PID (`--pid`), or a job started with `bwait start NAME -- cmd`. Prints a short summary. Exit codes: 0 done, 1 job failed, 3 `--fail` matched, 4 process vanished without a code, 75 `--max` reached (run the same command again), 2 bad arguments. |
-| `rgs` | `rg` for markdown and other long-line text: ±80 characters around each match, up to 10 matches per file and 40 in total, and a summary line saying how many were not shown. `--per-file N` for every occurrence in one file. |
+| `rgs` | Windows of ±80 characters around each match, up to 10 matches per file and 40 in total, with a summary of omitted matches. Use `--per-file N --max N` for N occurrences in one file. |
 | `gstat` | Like `git diff --stat`, but binary files (PNG snapshots and the like) are folded into one counter line. `gstat --show REV` for one commit. |
 | `qps` | Process search (`qps PATTERN`, `qps -x NAME`) that leaves out your own wrapper, cuts lines to 160 characters and folds child processes into a counter. |
 | `codex-final` | Extracts the final answer of `codex exec` from its log into `<log name without extension>.final.md` next to the log and prints its outline (`-q`: without the outline). Exit 1: no answer; 2: the run did not finish, the answer may be intermediate. |

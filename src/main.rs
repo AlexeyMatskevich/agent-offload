@@ -13,12 +13,18 @@ mod util;
 
 use std::path::Path;
 
-const QDIGEST_USAGE: &str = "qdigest [--lines N] \"question\" file... | -
+const QDIGEST_USAGE: &str = "qdigest [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] \"question\"
+  qdigest [--lines N] [--prefilter REGEX] \"question\" file... | -
   command | qdigest \"question\" -
 
+With no files, search documents and logs under DIR (default current directory).
+--glob selects visible files by pattern instead of default document extensions.
+Ranked answers are not exhaustive. --prefilter boosts matches in this mode.
 Select up to N source excerpts (default 20, range 1-60). Input from stdin
 is saved to a private file. [✓] marks an excerpt from the masked source.
 The role after [✓] is a model interpretation.
+--prefilter first tries matching paragraphs, headings and nearby context
+(case-insensitive Rust regex). Omit for counts and exhaustive searches.
 Exit code: 3 - partial result or invalid selections, 69 - model server unavailable.";
 
 const QLOCATE_USAGE: &str = "qlocate [--root DIR] [--steps N] \"what to find\" [subdirs...]
@@ -43,10 +49,42 @@ pub fn num_arg<T: std::str::FromStr>(v: Option<&String>) -> Option<T> {
 
 fn qdigest(argv: Vec<String>) -> i32 {
     let mut max_lines: usize = 20;
+    let mut pattern = None;
+    let (mut root, mut glob) = (None, None);
     let mut rest = Vec::new();
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
+            flag @ ("--root" | "--glob") => {
+                i += 1;
+                let Some(value) = argv.get(i).filter(|s| !s.trim().is_empty()) else {
+                    eprintln!("qdigest: {flag} needs a value\n{QDIGEST_USAGE}");
+                    return 2;
+                };
+                if flag == "--root" {
+                    root = Some(value.as_str());
+                } else {
+                    if let Err(e) = digest::validate_glob(value) {
+                        eprintln!("qdigest: {e}");
+                        return 2;
+                    }
+                    glob = Some(value.as_str());
+                }
+            }
+            "--prefilter" => {
+                i += 1;
+                let Some(raw) = argv.get(i) else {
+                    eprintln!("qdigest: --prefilter needs a regex\n{QDIGEST_USAGE}");
+                    return 2;
+                };
+                match digest::compile_prefilter(raw) {
+                    Ok(re) => pattern = Some(re),
+                    Err(e) => {
+                        eprintln!("qdigest: {e}");
+                        return 2;
+                    }
+                }
+            }
             "--lines" | "-n" => {
                 i += 1;
                 let Some(n) = num_arg(argv.get(i)) else {
@@ -63,12 +101,19 @@ fn qdigest(argv: Vec<String>) -> i32 {
         }
         i += 1;
     }
-    if rest.len() < 2 {
+    if rest.first().is_none_or(|q| q.trim().is_empty()) || (rest.len() > 1 && (root.is_some() || glob.is_some())) {
         eprintln!("{QDIGEST_USAGE}");
         return 2;
     }
     let question = rest.remove(0);
     let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    if rest.is_empty() {
+        let root = match paths::check_path(root.unwrap_or("."), &cwd, paths::Kind::Dir) {
+            Ok(real) => real,
+            Err(e) => { eprintln!("qdigest: {e}"); return 2; }
+        };
+        return show_digest(digest::discover(&question, &root, glob, pattern.as_ref(), max_lines.clamp(1, 60)));
+    }
     let mut files = Vec::new();
     for p in rest {
         if p == "-" {
@@ -98,7 +143,11 @@ fn qdigest(argv: Vec<String>) -> i32 {
             }
         }
     }
-    match digest::digest(&question, &files, max_lines.clamp(1, 60)) {
+    show_digest(digest::digest(&question, &files, max_lines.clamp(1, 60), pattern.as_ref()))
+}
+
+fn show_digest(outcome: Result<digest::Outcome, client::Error>) -> i32 {
+    match outcome {
         Ok(o) => {
             util::say(&o.text);
             if o.stats.incomplete() { 3 } else { 0 }
@@ -219,6 +268,13 @@ mod tests {
         assert_eq!(qlocate(v(&["--steps", "ten", "q"])), 2);
         assert_eq!(qlocate(v(&["q", "--steps"])), 2);
         assert_eq!(qlocate(v(&["q", "--root"])), 2);
+    }
+
+    #[test]
+    fn invalid_prefilter_is_a_usage_error() {
+        assert_eq!(qdigest(v(&["q", "-", "--prefilter"])), 2);
+        assert_eq!(qdigest(v(&["--prefilter", "(", "q", "-"])), 2);
+        assert_eq!(qdigest(v(&["--prefilter", "  ", "q", "-"])), 2);
     }
 
     /// A qlocate root that cannot be read gives exit code 2, like a qdigest path.

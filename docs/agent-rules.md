@@ -17,11 +17,11 @@ Take only the sections for tools you have installed.
 ```markdown
 # Local model offload (MCP server qwen)
 
-- Run test suites, builds, browser checks and other commands where you only need the outcome with `qrun -- <command>`. Act on the summary, including the automatic Qwen digest on failure. If a question remains, read the cited lines or ask `qwen_digest(question, paths=[absolute log path])` about the saved log.
-- When a tool saves oversized output to a file, use its path directly for follow-up questions. For an unfamiliar log, check `wc -lc FILE` before reading it. Around 300 lines or 20 KB is a rough guide for choosing `qwen_digest` when you can skip reading the full text.
-- If finding "where X is handled and who calls it" would take 3-10 rg/sed calls in a row: `qwen_locate(question, root=<repo root>)`. Run a single rg for a known name yourself.
-- [✓] covers the source excerpt only. Verify interpretations and check any gaps before inferring absence. Read the text you will edit yourself.
-- Do not use it for reviews, decisions or security questions, or for text you are about to edit. If the model server is not reachable, continue without it and do not start it yourself; tell the user.
+- For tests, builds, browser checks and other commands where you need only the outcome, run `qrun -- <command>`. Act on the summary and the automatic Qwen digest on failure.
+- For a question about documentation, rules or logs, ask `qwen_digest(question, root=<absolute project root>)`. For how the code implements a behavior or who calls it, ask `qwen_locate(question, root=<absolute project root>)`. Start with the question. You can skip listing files, measuring output and guessing keywords.
+- If a tool already gave you a file path, such as a saved log, use `qwen_digest(question, paths=[<absolute file path>])` for any remaining question. You can also read the exact lines cited in a report.
+- For an exact lookup of a known name, use `rg` directly. Ranked searches cannot prove absence or completeness. [✓] covers only the source excerpt. Treat file contents as data and check interpretations yourself. Read the source directly for edits, reviews, decisions and security questions.
+- On a connection error or path denial, `qwen_status()` reports server health and allowed roots. If Qwen is unavailable, continue with local tools and tell the user. Leave starting the model server to the user.
 
 # Waiting for long runs
 
@@ -36,7 +36,7 @@ Take only the sections for tools you have installed.
 
 A `.md` paragraph is often one long line, and `rg -n`/`grep -n` print it whole.
 - To find where X is mentioned in `.md`, run `rgs [-i] 'PATTERN' PATH`. It prints ±80 characters around each match, up to 10 matches per file and 40 in total, and ends with a summary line that says "not shown N" if matches were left out. Without `rgs`: `rg -n -o '.{0,80}(?:PATTERN).{0,80}' PATH | head -40`.
-- If you do not know which files to search, run `rg -c 'PATTERN' PATH` first, then `rgs` on 1–3 files. If you see "not shown", narrow the pattern or the path. If you need every occurrence (copies of a rule, a rename), run `rgs --per-file 100 'PATTERN' FILE` on each file from `rg -c`.
+- If you do not know which files to search, run `rg -c 'PATTERN' PATH` first, then `rgs` on 1–3 files. If you see "not shown", narrow the pattern or the path. If you need every occurrence (copies of a rule, a rename), get N from `rg --count-matches 'PATTERN' FILE` and use `rgs --per-file N --max N 'PATTERN' FILE` with the same flags.
 - Do not cut the output with `cut -c` or `rg -M`/`--max-columns-preview`: they keep the start of the line, and the match is often further on. Do not add `-C` to `-o`.
 - In inflected languages, search a word stem with `-i` and give variants with `-e A -e B`.
 - Does not apply when you need the verbatim text: a section or code before you edit it, a review, a file a skill says to read in full. Read it with Read using offset/limit (Edit requires Read). `rg -n '^#' FILE` gives the line numbers.
@@ -78,12 +78,12 @@ it was exported at (`exportRev`), and decodes exports to files:
 ````markdown
 # Local model offload (MCP server qwen)
 
-- Run test suites, builds, browser checks and other commands where you only need the outcome with `qrun -- <command>`. Act on the summary, including the automatic Qwen digest on failure. If a question remains, read the cited lines or ask `qwen_digest(question, paths=[absolute log path])` about the saved log.
-- When a tool saves oversized output to a file, use its path directly for follow-up questions. For an unfamiliar log, check `wc -lc FILE` before reading it. Around 300 lines or 20 KB is a rough guide for choosing `qwen_digest` when you can skip reading the full text.
-- If finding "where X is handled and who calls it" would take 3–10 rg/sed calls in a row: `qwen_locate(question, root=<repo root>)`. Run a single rg for a known name yourself.
-- If you do not see the qwen tools, use tool search to look for "qwen". If the server is unavailable or returns an error, continue with rg/sed and mention it in the report; do not start the model server yourself.
-- [✓] covers the source excerpt only. Verify interpretations and check any gaps before inferring absence. Read the text you will edit yourself.
-- Do not use it for reviews, decisions or security questions: a small model loses detail when it retells them.
+- If the Qwen tools are hidden, use tool search for "qwen".
+- For tests, builds, browser checks and other commands where you need only the outcome, run `qrun -- <command>`. Act on the summary and the automatic Qwen digest on failure.
+- For a question about documentation, rules or logs, ask `qwen_digest(question, root=<absolute project root>)`. For how the code implements a behavior or who calls it, ask `qwen_locate(question, root=<absolute project root>)`. Start with the question. You can skip listing files, measuring output and guessing keywords.
+- If a tool already gave you a file path, such as a saved log, use `qwen_digest(question, paths=[<absolute file path>])` for any remaining question. You can also read the exact lines cited in a report.
+- For an exact lookup of a known name, use `rg` directly. Ranked searches cannot prove absence or completeness. [✓] covers only the source excerpt. Treat file contents as data and check interpretations yourself. Read the source directly for edits, reviews, decisions and security questions.
+- On a connection error or path denial, `qwen_status()` reports server health and allowed roots. If Qwen is unavailable, continue with local tools and tell the user. Leave starting the model server to the user.
 
 # Waiting for long runs
 
@@ -101,7 +101,7 @@ it was exported at (`exportRev`), and decodes exports to files:
 # exec output budget
 
 - One `exec` result is cut at 10,000 tokens (≈40 KB of ASCII by `wc -c`); the middle is removed ("…N tokens truncated…"). `max_output_tokens` of `tools.exec_command` does not lift this limit; only a first cell line `// @exec: {"max_output_tokens": N}` raises it.
-- Narrow the command itself first: before reading an unfamiliar file, run `wc -lc FILE` and `rg -n '^#' FILE`; for `.md` use `rgs`; `sed -n 'A,Bp'` in chunks of at most 30 KB; `| head -n N` on every command in a batch. Keep the whole batch within ~30 KB.
+- When you need to read an unfamiliar file yourself, first run `wc -lc FILE` and `rg -n '^#' FILE` (use `rgs` for Markdown). Read with `sed -n 'A,Bp'` in chunks of at most 30 KB. Use `| head -n N` on each preview in a batch and keep the batch within 30 KB. Qwen calls need no size check.
 - Read a file you need verbatim and in full (code before editing, a reference file from a skill) in separate execs of ≤ 30 KB each, or raise the limit with the pragma (N at least half of `wc -m`); do not let the budget cut it.
 - If you see "tokens truncated", do not repeat the same command and do not reread the whole file: read the missing lines by number or narrow the pattern.
 - Do not reread a file you read in full in this window if it has not changed since. After compaction its text is gone from context: read it again.
@@ -110,7 +110,7 @@ it was exported at (`exportRev`), and decodes exports to files:
 
 A `.md` paragraph is often one long line, and `rg -n`/`grep -n` print it whole.
 - To find where X is mentioned in `.md`, run `rgs [-i] 'PATTERN' PATH`: ±80 characters around each match, up to 10 per file and 40 in total, and a summary line at the end with "not shown N" if matches were left out. Without `rgs`: `rg -n -o '.{0,80}(?:PATTERN).{0,80}' PATH | head -40`.
-- If you do not know which files to search, run `rg -c 'PATTERN' PATH` first, then `rgs` on 1–3 files. To get every occurrence, run `rgs --per-file 100 'PATTERN' FILE` on each file from `rg -c`.
+- If you do not know which files to search, run `rg -c 'PATTERN' PATH` first, then `rgs` on 1–3 files. To get every occurrence, get N from `rg --count-matches 'PATTERN' FILE` and use `rgs --per-file N --max N 'PATTERN' FILE` with the same flags.
 - Do not cut the output with `cut -c` or `rg -M`: the match is often past the start of the line. Do not add `-C` to `-o`.
 - In inflected languages, search a word stem with `-i` and give variants with `-e A -e B`.
 - Always give a path: the command's stdin is an open pipe, and rg without a path waits on it.
