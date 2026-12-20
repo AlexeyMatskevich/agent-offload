@@ -1,8 +1,8 @@
 { lib, rustPlatform, ripgrep }:
 
 # One binary, the command is picked by the symlink name:
-#   qrun      - run a command, keep its log, digest a failure with the local model
-#   qdigest   - short answer about large files/logs, quotes checked against the file
+#   qrun      - run a command, keep its log, print diagnostics and digest failures
+#   qdigest   - short answer about large files/logs, excerpts selected by ID
 #   qlocate   - read-only multi-step code search, places with quotes
 #   qwen-mcp  - qdigest/qlocate as an MCP server (stdio) for Claude Code and Codex
 rustPlatform.buildRustPackage {

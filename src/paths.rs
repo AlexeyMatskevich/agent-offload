@@ -18,7 +18,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, MetadataExt as CapMetadataExt, OpenOptions, OpenOptionsExt as CapOpenOptionsExt};
 use regex::Regex;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
@@ -378,14 +378,17 @@ pub fn check_path(p: &str, base: &Path, kind: Kind) -> Result<PathBuf, String> {
 
 const MAX_SKIP: u64 = 8 << 30;
 
-/// File text: at most limit bytes from the end (in logs the end matters). Returns
-/// the text and the line number it starts at (if the beginning was skipped).
-pub fn read_text(mut f: File, limit: u64) -> Result<(String, usize), String> {
+/// File text: at most limit bytes from the end, and the first retained line number.
+/// The third value counts raw bytes omitted from the start, including any
+/// discarded partial line. A single very long line can start at line 1
+/// even when several megabytes of its prefix are missing.
+pub fn read_text_with_coverage(mut f: File, limit: u64) -> Result<(String, usize, u64), String> {
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut first_line = 1;
-    if size > limit {
+    let skip = size.saturating_sub(limit);
+    let mut mid_line = false;
+    if skip > 0 {
         // count newlines in the skipped part so that line numbers stay correct
-        let skip = size - limit;
         // The skipped part is read in full (to count lines), so its size
         // is limited, and a NUL in it signals a binary or sparse file
         // (truncate -s 1T): otherwise reading the "hole" would take minutes.
@@ -398,30 +401,40 @@ pub fn read_text(mut f: File, limit: u64) -> Result<(String, usize), String> {
             let want = left.min(buf.len() as u64) as usize;
             let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
             if n == 0 {
-                break;
+                return Err("file shortened while counting skipped lines".into());
             }
             if buf[..n].contains(&0) {
                 return Err("binary file, not read".into());
             }
             first_line += buf[..n].iter().filter(|&&b| b == b'\n').count();
+            mid_line = buf[n - 1] != b'\n';
             left -= n as u64;
         }
-        f.seek(SeekFrom::Start(skip)).map_err(|e| e.to_string())?;
     }
     let mut bytes = Vec::new();
     f.take(limit).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return Err("binary file, not read".into());
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if first_line > 1 {
-        // the first line is cut in the middle: drop it
-        if let Some(i) = text.find('\n') {
-            text.drain(..=i);
-            first_line += 1;
+    // Prefer complete lines when possible. Keep the suffix if the entire
+    // window belongs to one large line, with or without a trailing newline.
+    let mut start = 0;
+    if mid_line && let Some(i) = bytes.iter().position(|&b| b == b'\n') && i + 1 < bytes.len() {
+        start = i + 1;
+        first_line += 1;
+    }
+    let mut text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    if skip > 0 {
+        // The matching BEGIN may have fallen outside the retained tail.
+        static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap()
+        });
+        if let Some(m) = BOUNDARY.find(&text) && m.as_str().starts_with("-----END") {
+            let lines = text[..m.end()].matches('\n').count();
+            text.replace_range(..m.end(), &format!("<redacted:private-key>{}", "\n".repeat(lines)));
         }
     }
-    Ok((text, first_line))
+    Ok((text, first_line, skip + start as u64))
 }
 
 /// Exclusion globs for rg go AFTER the model's glob (in rg the last one wins);
@@ -582,7 +595,7 @@ mod tests {
         std::os::unix::fs::symlink(fx.b.join("share"), fx.a.join("result")).unwrap();
         let (f, real) = fx.roots.open_checked("result/doc/README", &fx.a, Kind::File).unwrap();
         assert_eq!(real, fx.b.join("share/doc/README"));
-        assert_eq!(read_text(f, 1 << 20).unwrap().0, "docs in another root\n");
+        assert_eq!(read_text_with_coverage(f, 1 << 20).unwrap().0, "docs in another root\n");
         let (_, real) = fx.roots.open_checked("result", &fx.a, Kind::Dir).unwrap();
         assert_eq!(real, fx.b.join("share"));
         assert_eq!(fx.roots.found_file("result/doc/README", &fx.a), Some(fx.b.join("share/doc/README")));
@@ -655,6 +668,30 @@ mod tests {
         std::fs::remove_dir_all(&fx.base).ok();
     }
 
+    #[test]
+    fn tail_coverage_preserves_line_boundaries_and_counts_skipped_bytes() {
+        let fx = fixture("tail-coverage");
+        let read = |body: &str, limit| {
+            std::fs::write(fx.a.join("tail.log"), body).unwrap();
+            let (f, _) = fx.roots.open_checked("tail.log", &fx.a, Kind::File).unwrap();
+            read_text_with_coverage(f, limit).unwrap()
+        };
+        assert_eq!(read("one\ntwo\n", 8), ("one\ntwo\n".into(), 1, 0));
+        assert_eq!(read("one\ntwo\n", 4), ("two\n".into(), 2, 4));
+        assert_eq!(read("one\ntwo\n", 6), ("two\n".into(), 2, 4));
+        assert_eq!(read("one\ntwo\nlast", 5), ("last".into(), 3, 8));
+        // A split Cyrillic character in the discarded fragment must not change byte counts.
+        assert_eq!(read("я\nend", 5), ("end".into(), 2, 3));
+        assert_eq!(read("1234567890", 4), ("7890".into(), 1, 6));
+        assert_eq!(read("1234567890\n", 5), ("7890\n".into(), 1, 6));
+        assert_eq!(read("one\n1234567890", 4), ("7890".into(), 2, 10));
+        let tail = "sensitive\n-----END PRIVATE KEY-----\nvisible\n";
+        let (text, first, _) = read(&format!("-----BEGIN PRIVATE KEY-----\n{tail}"), tail.len() as u64);
+        assert_eq!(first, 2);
+        assert_eq!(text, "<redacted:private-key>\n\nvisible\n");
+        std::fs::remove_dir_all(&fx.base).ok();
+    }
+
     /// Sparse file: the "hole" is not read for minutes just to count lines.
     #[test]
     fn sparse_file_is_rejected_fast() {
@@ -666,7 +703,7 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&p).and_then(|mut f| std::io::Write::write_all(&mut f, b"tail\n")).unwrap();
         let (f, _) = fx.roots.open_checked("big.log", &fx.a, Kind::File).unwrap();
         let started = std::time::Instant::now();
-        let e = read_text(f, 1 << 20).err().unwrap();
+        let e = read_text_with_coverage(f, 1 << 20).err().unwrap();
         assert!(e.contains("binary") || e.contains("too large"), "{e}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         std::fs::remove_dir_all(&fx.base).ok();

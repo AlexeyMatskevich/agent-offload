@@ -1,18 +1,14 @@
 # agent-offload
 
-Offload the bulk reading of coding agents (Claude Code, Codex) to a fast local
-model, plus a few small non-LLM helpers that keep tool output short.
+Keep noisy command output on disk and get a short diagnostic report with
+`qrun`. Failed commands automatically get a Qwen digest. For an unresolved
+question about a saved log, use `qdigest`. For a multi-step search through
+code, use `qlocate`.
 
-Large logs and multi-step code searches eat the context of an expensive agent.
-`agent-offload` lets a small local model do that reading and return a short
-answer. The model is served by a local OpenAI-compatible server (for example
-llama.cpp's `llama-server` with a Qwen model, see [Backend](#backend)). Every answer
-item carries a quote `file:line — "fragment"`, and each quote is checked
-against the file before the agent sees it, so the agent can rely on verified pointers instead of trusting the small
-model's summary.
-
-Only two jobs are delegated: running checks while keeping their logs, and
-multi-step code search.
+These tools use a local OpenAI-compatible model server such as
+[llama-server](#backend). The model selects evidence by ID. Rust supplies the
+source path, line number and excerpt. Claude Code and Codex can use these
+tools through the included MCP server.
 
 ## Contents
 
@@ -42,15 +38,26 @@ qwen-mcp            # MCP server (stdio): qwen_digest, qwen_locate, qwen_status
 
 ### qrun
 
-Runs a command, waits for it, writes all output to a log and prints a short
-summary: exit code, time, test-runner summary lines (node:test, vitest, jest,
-playwright, mocha, pytest, cargo, tsc) and error lines that were not in the
-previous run with the same tag. If the command failed (or `--digest` is given),
-the local model reads the log and answers with `log:line` quotes checked
-against the file; `--no-digest` skips that.
+Runs a command, saves its full output and prints the exit status, elapsed
+time, line count and size in KiB. The report includes recognized test summaries
+and new error signatures compared with the previous run under the same tag.
+On failure it also looks for the first failed test, error, assertion values,
+source location and stack frame. These are pattern matches and may be incomplete.
+
+Run tests, builds and browser checks with `qrun -- <command>`. By default,
+successful runs end with the local report. On a nonzero exit, Qwen also
+analyzes the saved log and returns cited excerpts. If analysis fails, the
+diagnostics, log and original exit status remain available. Only open the
+log or ask `qwen_digest` if the summary leaves a specific question open.
+The model sees a stable per-tag log label so identical input can reuse the
+server's prompt cache. Citations still identify the actual timestamped log.
+When the backend reports cache usage for each request, the digest shows
+the number of cached input tokens over the total for that run.
 
 - A single string after `--` is run with `bash -o pipefail -c`.
-- `--question` (`-q`) replaces the default question ("why did the command fail?").
+- `--digest` or `--question` (`-q`) requests analysis even on success. A
+  question replaces the default prompt. `--no-digest` disables analysis
+  even on failure. The last explicit switch wins even with a question.
 - The command's stdin is `/dev/null`: interactive prompts get end of input.
 - `--timeout SEC` (whole seconds, at most 604800) sends TERM to the whole
   process group, then KILL to the group if anything in it is still running
@@ -66,46 +73,47 @@ against the file; `--no-digest` skips that.
 
 ### qdigest
 
-Answers a question about one or more large files (or stdin, saved to a private
-temp file with `-`) in at most N lines (`--lines`/`-n`, default 20). Raw files
-stay on disk. Exit code: 0 ok, 3 some quotes were not verified, 69 the model
-server is not reachable, 2 bad arguments (including a non-numeric `--lines`)
-or a path that may not be read, 1 other errors.
+Answers a question about one or more files. Use `-` to save stdin in a
+private file. `--lines` or `-n` limits the number of excerpts (1–60, default
+20). The raw files stay on disk.
+
+Long lines are split into overlapping excerpts of up to 360 Unicode characters.
+Each excerpt keeps the original physical line number. Large inputs are read
+in chunks. A final pass selects from the original excerpts, including local
+matches for identifiers and common test diagnostics. If the model selects
+nothing useful, any local matches are shown separately as unranked candidates.
+For enumeration, the model selects matching records before extra details.
+Rust caps the number of distinct excerpts after validating IDs. When space
+is limited, the first excerpt for each selected line takes priority over
+additional fragments of a long line. The omitted count covers validated
+selections beyond the cap. Unseen matches cannot be counted this way.
+The report identifies skipped input and incomplete passes.
+
+Exit codes are 0 for success, 3 for partial coverage or invalid selections,
+69 for an unreachable model server, 2 for bad arguments or a denied path,
+and 1 for other errors.
 
 ### qlocate
 
-Read-only multi-step code search. The model calls three tools inside the root
-(default: the current directory): `search` (ripgrep), `read` (numbered line
-ranges) and `list` (files, respecting `.gitignore`), for at most `--steps`
-turns (default 8). It returns a list of places `path:line — "fragment" — role`
-(the model is asked for at most 15), each quote checked against the file.
-Exit codes as for `qdigest` (a non-numeric `--steps` or a root that may not
-be read gives 2).
+Searches read-only within the root (default current directory) using
+`search` (ripgrep), `read` (numbered line ranges) and `list` (file names).
+The model can select up to 15 excerpts from `read` results. Duplicate calls
+are skipped. Search stops after `--steps` turns (default 8), 24 distinct
+tool calls, or two turns without new files or lines. A tool call printed as
+text gets one correction attempt when budget permits. The report flags
+limits and incomplete searches. Exit codes follow `qdigest`.
 
 ### Quote checks
 
-Each quote in an answer is marked:
+The model returns IDs and short roles. Rust validates the IDs against the
+rows supplied to that request and renders each selection as
+`file:line — "excerpt" [✓] — role`. Duplicate IDs are ignored. Unknown IDs
+and malformed selections are reported and receive no mark.
 
-- `[✓]` the fragment is on the cited line (or within the cited range)
-  verbatim; `[✓ across line break]` it is verbatim but wraps over adjacent
-  lines;
-- `[≈ line N]` the fragment is verbatim, but on another line nearby (up to
-  3 lines away);
-- `[✗ ...]` not verified: file not found or not readable, quote shorter than
-  10 characters, a bad line number or one past the end of the file, a line in
-  the unread start of a very large file, or text not in the file (or found
-  only on a distant line, which the mark names).
-
-Text is compared after collapsing whitespace, removing terminal colours and
-masking secrets, the same way the model saw it. A range wider than 20 lines
-is checked against its first line only. Marks the model wrote itself are
-removed before checking. Agents should rely on `[✓]` items and check the
-others themselves.
-
-`qdigest` answers end with the quote statistics, the line ranges that were not
-read (if a file was too large) and the paths of the raw files. `qlocate`
-answers end with the quote statistics; their header line says when the search
-was cut short by `QWEN_CALL_BUDGET_MS`.
+`[✓]` covers only the excerpt in the input snapshot, after terminal colour
+removal and secret masking. The model's role is an interpretation. Check the
+source before editing, especially if the file may have changed. An empty
+selection does not establish that a fact is absent.
 
 ### MCP server (`qwen-mcp`)
 
@@ -120,19 +128,20 @@ JSON-RPC 2.0 over stdio, one message per line (protocol versions 2025-11-25,
 
 The tools are annotated `readOnlyHint: true` and carry
 `_meta["anthropic/alwaysLoad"]`; the server's `instructions` tell the agent
-when to use them and how to read the quote marks.
+when to use them and how to interpret the excerpts.
 
-- At most `QWEN_MCP_CONCURRENCY` (default 2) calls talk to the model at once;
-  the others wait up to 90 s, then return a "busy" error.
+- Each MCP process admits up to `QWEN_MCP_CONCURRENCY` calls (default 2).
+  Other calls wait up to 90 s before a "busy" error. A digest may send two
+  chunk requests concurrently. The backend manages its own queue.
 - `qwen_locate` stops at `QWEN_CALL_BUDGET_MS` (default 100 s) and returns what
   it has found, marked as possibly incomplete.
 - `notifications/cancelled` stops a running call: a model request in flight
   is dropped within about a quarter of a second and its slot is freed. When
   stdin closes, running calls are cancelled the same way and the server exits
   within about 5 s.
-- The server never runs builds or tests. The agent runs them itself (for
-  example with `qrun --no-digest` inside its sandbox) and passes the log path
-  to `qwen_digest`.
+- The server never runs builds or tests. The agent runs them with
+  `qrun -- <command>` in its sandbox and can pass the log path to
+  `qwen_digest` for follow-up questions.
 
 ## Install
 
@@ -231,9 +240,9 @@ and only if its host is allowed: approve the network prompt, add the host to
 the sandbox's allowed domains in settings, or (in auto mode) name it in the
 command's `allowed_domains`. The client retries through `HTTP_PROXY` when the
 direct connection is refused or unreachable, and only if that proxy is on
-this machine (`localhost`, `127.0.0.0/8`, `::1`). Otherwise run
-`qrun --no-digest -- <command>` and pass the printed log path to the
-`qwen_digest` tool; the error messages say this too.
+this machine (`localhost`, `127.0.0.0/8`, `::1`). If the sandbox blocks
+automatic analysis, use the printed log path with `qwen_digest` to answer
+any remaining question. There is no need to rerun the command.
 
 ## Setup for Codex
 
@@ -263,7 +272,7 @@ QWEN_TOOLS_ROOTS_EXTRA = "/home/you/src"
 
 Codex's default `tool_timeout_sec` is 60 s. 300 s covers typical calls, but
 one `qwen_digest` call can make several model requests (one per chunk of a
-large input, then a final one and maybe a repair request), each allowed up to
+large input, then a final selection if needed), each allowed up to
 `QWEN_TIMEOUT_MS`, and it may first wait up to 90 s for a free slot. For very
 large inputs or a busy server, raise it (for example to 600) or lower
 `QWEN_MAX_CHARS`. Check with `codex mcp list` and `/mcp`. Codex also
@@ -278,10 +287,12 @@ All are optional.
 |---|---|---|
 | `QWEN_URL` | `http://127.0.0.1:8090` | Model server base URL; only `http://`. `/v1/chat/completions` and `/health` are appended. |
 | `QWEN_MODEL` | unset | Sent as `model`. Unset: no `model` field, the server uses its loaded model (the stats line shows the name the server returns). |
-| `QWEN_EFFORT` | `none` | Sent verbatim as `reasoning_effort`; which values are accepted depends on your server. |
+| `QWEN_EFFORT` | `low` | Shared `reasoning_effort` for both tasks. Basalt 0.3.14 with Qwen4 accepts `none` or `off` to disable thinking. |
+| `QWEN_DIGEST_EFFORT` | inherits `QWEN_EFFORT` | Overrides the shared level for `qrun`, `qdigest` and `qwen_digest`, including all chunks and final selection. |
+| `QWEN_LOCATE_EFFORT` | inherits `QWEN_EFFORT` | Overrides the shared level for every `qlocate` and `qwen_locate` turn. |
 | `QWEN_TIMEOUT_MS` | `300000` | Read timeout of one model request; `0` or a non-number means the default. |
 | `QWEN_CHUNK_CHARS` | `60000` | `qdigest`: chunk size for map-reduce over large inputs. |
-| `QWEN_MAX_CHARS` | `1500000` | `qdigest`: total characters read; beyond that the start and end are kept and the skipped line ranges are named in the answer. |
+| `QWEN_MAX_CHARS` | `1500000` | `qdigest`: approximate source budget shared equally across files, including space for IDs. Over budget, keeps the start and end and reports gaps. |
 | `QWEN_CALL_BUDGET_MS` | `100000` | `qlocate`: time budget, after which it answers with what it has. |
 | `QWEN_MCP_CONCURRENCY` | `2` | MCP server: calls that may talk to the model at once. |
 | `QWEN_TOOLS_ROOTS` | see below | Colon-separated directories that may be read; replaces the default roots. |
@@ -408,8 +419,8 @@ is in its header comment.
 - `qwen_status` calls `GET /health` and shows the fields `status`, `model`,
   `loaded` and `max_context` when the server returns them; a server without
   `/health` reports an error there even if chat works.
-- The local model is weaker than the agent. Quotes are verified; conclusions
-  are not. Do not use it for reviews, decisions or security questions, or for
+- The model can miss relevant text or misinterpret a genuine excerpt.
+  Read the source yourself for reviews, decisions or security questions, or for
   text you are about to edit.
 - Tested with one local OpenAI-compatible server serving a Qwen model; other
   OpenAI-compatible servers should work but have not been tested.

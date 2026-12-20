@@ -135,12 +135,10 @@ fn pct_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' && let Some(hex) = s.get(i + 1..i + 3) && let Ok(v) = u8::from_str_radix(hex, 16) {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -171,12 +169,16 @@ struct Resp {
 
 fn exchange(connect: (&str, u16), request: &[u8]) -> std::io::Result<Resp> {
     let addr = format!("{}:{}", connect.0, connect.1);
-    let mut s = TcpStream::connect(&addr)?;
+    let s = TcpStream::connect(&addr)?;
     let deadline = std::time::Instant::now() + timeout();
     // Read with short waits: a cancelled MCP call drops the request at once
     // (the connection is closed) instead of holding a slot until generation ends.
     s.set_read_timeout(Some(CANCEL_POLL))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
+    exchange_stream(s, request, deadline)
+}
+
+fn exchange_stream(mut s: impl Read + Write, request: &[u8], deadline: std::time::Instant) -> std::io::Result<Resp> {
     s.write_all(request)?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 16 << 10];
@@ -222,8 +224,7 @@ fn exchange(connect: (&str, u16), request: &[u8]) -> std::io::Result<Resp> {
 
 fn dechunk(mut b: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(nl) = b.windows(2).position(|w| w == b"\r\n") else { break };
+    while let Some(nl) = b.windows(2).position(|w| w == b"\r\n") {
         let size_str = String::from_utf8_lossy(&b[..nl]);
         let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
         if size == 0 || b.len() < nl + 2 + size {
@@ -326,21 +327,39 @@ pub fn health() -> Result<Value, Error> {
 
 pub struct Reply {
     pub message: Value,
+    pub truncated: bool,
     pub prompt_tokens: u64,
+    pub cached_tokens: Option<u64>,
     pub completion_tokens: u64,
 }
 
-/// One request to the model. QWEN_EFFORT is sent as reasoning_effort unchecked (default
-/// none; the server decides which values are valid). Summarizing and searching
-/// need no thinking: for a compressing model, thinking tends to hurt.
-pub fn chat(messages: &Value, tools: Option<&Value>, max_tokens: u32, session: &str) -> Result<Reply, Error> {
+#[derive(Clone, Copy)]
+pub enum Task { Digest, Locate }
+
+impl Task {
+    fn resolve(self, get: impl Fn(&str) -> Option<String>) -> String {
+        let (specific, default) = match self {
+            Self::Digest => ("QWEN_DIGEST_EFFORT", "low"),
+            Self::Locate => ("QWEN_LOCATE_EFFORT", "low"),
+        };
+        [specific, "QWEN_EFFORT"].iter().filter_map(|name| get(name))
+            .find(|v| !v.trim().is_empty()).unwrap_or_else(|| default.into())
+    }
+
+    pub fn effort(self) -> String {
+        self.resolve(|name| std::env::var(name).ok())
+    }
+}
+
+/// Use the same setting on every request, including a tool-free final locate turn.
+pub fn chat(messages: &Value, tools: Option<&Value>, max_tokens: u32, session: &str, effort: &str) -> Result<Reply, Error> {
     if cancelled() {
         return Err(Error::Other("call cancelled".into()));
     }
     let mut body = json!({
         "messages": messages,
         "max_tokens": max_tokens,
-        "reasoning_effort": std::env::var("QWEN_EFFORT").unwrap_or_else(|_| "none".into()),
+        "reasoning_effort": effort,
         "temperature": 0.2,
         "stream": false,
     });
@@ -368,7 +387,9 @@ pub fn chat(messages: &Value, tools: Option<&Value>, max_tokens: u32, session: &
     }
     Ok(Reply {
         message,
+        truncated: res["choices"][0]["finish_reason"] == "length",
         prompt_tokens: res["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        cached_tokens: res["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
         completion_tokens: res["usage"]["completion_tokens"].as_u64().unwrap_or(0),
     })
 }
@@ -376,6 +397,20 @@ pub fn chat(messages: &Value, tools: Option<&Value>, max_tokens: u32, session: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_effort_precedes_global_and_ignores_blank_values() {
+        let get = |key: &str| match key {
+            "QWEN_EFFORT" => Some("none".into()),
+            "QWEN_LOCATE_EFFORT" => Some("high".into()),
+            "QWEN_DIGEST_EFFORT" => Some(" ".into()),
+            _ => None,
+        };
+        assert_eq!(Task::Digest.resolve(get), "none");
+        assert_eq!(Task::Locate.resolve(get), "high");
+        assert_eq!(Task::Digest.resolve(|_| None), "low");
+        assert_eq!(Task::Locate.resolve(|_| None), "low");
+    }
+
     #[test]
     fn url_and_b64() {
         let u = parse_url("http://us%40r:p%3Ass@127.0.0.1:3128").unwrap();
@@ -412,27 +447,21 @@ mod tests {
     /// Cancelling a call aborts a request that is already waiting for the server's response.
     #[test]
     fn cancel_interrupts_request_in_flight() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        // the server accepts the connection and stays silent
-        let hold = std::thread::spawn(move || {
-            let (s, _) = l.accept().unwrap();
-            std::thread::sleep(Duration::from_secs(5));
-            drop(s);
-        });
+        // Hold the peer open without replying or binding a network port.
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(CANCEL_POLL)).unwrap();
         let flag = Arc::new(AtomicBool::new(false));
         set_cancel(Some(flag.clone()));
-        let f2 = flag.clone();
-        std::thread::spawn(move || {
+        let cancel = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
-            f2.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Relaxed);
         });
         let started = std::time::Instant::now();
-        let r = exchange(("127.0.0.1", port), b"GET / HTTP/1.1\r\n\r\n");
+        let r = exchange_stream(stream, b"GET / HTTP/1.1\r\n\r\n", started + Duration::from_secs(5));
         set_cancel(None);
+        cancel.join().unwrap();
         let e = r.err().expect("the request must be interrupted");
         assert_eq!(e.kind(), ErrorKind::Interrupted, "{e}");
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
-        hold.join().unwrap();
     }
 }

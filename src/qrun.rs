@@ -1,12 +1,12 @@
 //! qrun: run a command (tests, build, checks), wait for it to finish, save
-//! the full log and print a short summary. On failure, the log is analyzed by Qwen.
+//! the full log and print a short summary. Qwen analyzes failures by default.
 //! qrun's exit code equals the command's exit code (124 means timeout).
 
 use crate::client::Error;
-use crate::digest::{FileRef, digest};
+use crate::digest::{FileRef, digest_run};
 use crate::privdir::{Private, open_in, private_in, tmp_root};
-use crate::util::{NewErrors, clip, say, slug, stamp, strip_ansi};
-use regex::Regex;
+use crate::util::{ErrLine, NewErrors, clip, say, slug, stamp, strip_ansi};
+use regex::{Regex, RegexSet};
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -18,10 +18,11 @@ use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "qrun [--tag NAME] [--question \"question\"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
 
-Runs the command, writes all output to a log and prints a summary: exit code,
-time, test summary lines, and error lines that were not in the previous run
-with the same tag. If the command failed (or --digest is given), Qwen reads
-the log and answers briefly with `log:line` quotes checked against the file.
+Saves the full log and prints the exit status, time, log size, test summary,
+first failure details and new error signatures compared with the previous run.
+Qwen analyzes failures automatically. --digest or --question (-q) requests
+analysis even on success. --no-digest disables it even on failure. The last
+explicit --digest or --no-digest wins, including when a question is given.
 A single string after -- is run with bash -o pipefail -c.
 
 Logs: $QRUN_DIR (default $TMPDIR/qrun or /tmp/qrun)/<tag>/, plus last.log and prev.log.";
@@ -53,7 +54,7 @@ const SUMMARY_WINDOW: usize = 400;
 struct Args {
     tag: Option<String>,
     question: Option<String>,
-    want: &'static str,
+    digest_override: Option<bool>,
     timeout: u64,
     tail: usize,
     cmd: Vec<String>,
@@ -62,7 +63,7 @@ struct Args {
 /// Parses arguments before running the command. Ok(None) means print help;
 /// Err means an invalid argument (exit code 2).
 fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
-    let mut a = Args { tag: None, question: None, want: "auto", timeout: 0, tail: 0, cmd: Vec::new() };
+    let mut a = Args { tag: None, question: None, digest_override: None, timeout: 0, tail: 0, cmd: Vec::new() };
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -76,10 +77,13 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
             }
             "--question" | "-q" => {
                 i += 1;
-                a.question = argv.get(i).cloned();
+                let q = argv.get(i).filter(|q| !q.trim().is_empty() && !matches!(q.as_str(),
+                    "--" | "--tag" | "--question" | "-q" | "--digest" | "--no-digest" | "--timeout" | "--tail" | "-h" | "--help"
+                )).ok_or("--question needs a non-empty question")?;
+                a.question = Some(q.clone());
             }
-            "--digest" => a.want = "always",
-            "--no-digest" => a.want = "never",
+            "--digest" => a.digest_override = Some(true),
+            "--no-digest" => a.digest_override = Some(false),
             "--timeout" => {
                 i += 1;
                 a.timeout = crate::num_arg(argv.get(i))
@@ -134,17 +138,74 @@ fn for_each_line<R: BufRead>(mut r: R, max: usize, mut f: impl FnMut(&str)) {
     }
 }
 
+// Capture the first occurrence of each kind independently of the previous run.
+// A repeated failure can have different assertion values or a different location.
+static FAILURE_DETAILS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)^\s*(?:\[fail(?:ed)?\]|fail(?:ed)?\s+\S|not ok\b|test .+ \.\.\. failed\b|[✗✘✖×]\s*\S|\d+\)\s+\S)",
+        r"(?i)^\s*(?:error\b|exception\b|panic(?:ked)?\b|thread .+ panicked at|[\w.]+Error\b|ошибка\b)",
+        r"(?i)^\s*(?:\[assert\]|assert(?:ion)?(?:error)?\b|E\s+assert\b|expect\()",
+        r"(?i)^\s*[-+]?\s*(?:expected|left|ожидалось)\s*[:=]",
+        r"(?i)^\s*[-+]?\s*(?:received|actual|right|получено)\s*[:=]",
+        r"^\s*(?:-->\s+|❯\s+|File .+, line \d+|[^\s:]+\.\w+:\d+)",
+        r"^\s*at\s+.+:\d+",
+    ]).unwrap()
+});
+
+/// Preserve isolated log diagnostics for the final digest even when a model
+/// reading one chunk cannot answer the entire question.
+pub(crate) fn diagnostic_row(row: &str) -> bool {
+    static FAILURE: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new([
+        r"(?i)\bexit(?: code|_code)?[ :=]+-?[1-9]\d*\b",
+        r"(?i)\b(?:npm (?:err!|error)|fatal error:|error\[E\d+\]|error: )",
+        r#"(?i)"(?:status|level|result|outcome|severity)"\s*:\s*"(?:fail(?:ed|ure)?|error|fatal)""#,
+        r#"(?i)"(?:error|assertion|exception)"\s*:\s*"[^"]+"#,
+    ]).unwrap());
+    FAILURE_DETAILS.is_match(row) || FAILURE.is_match(row) || SUMMARY.iter().any(|re| re.is_match(row))
+}
+
 /// What from the log goes into the report.
 struct Scan {
     lines: usize,
-    summary: Vec<String>,
+    summary: Vec<ErrLine>,
+    details: Vec<ErrLine>,
     errors: NewErrors,
     tail: Vec<String>,
 }
 
+impl Scan {
+    fn diagnostics(&self, has_base: bool, failed: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut shown = std::collections::HashSet::new();
+        for (label, items) in [
+            ("summary lines from the log:", &self.summary),
+            ("first failure details:", &self.details),
+            ("error lines:", &self.errors.items),
+        ] {
+            let mut first = true;
+            for item in items {
+                if !shown.insert(item.line) {
+                    continue;
+                }
+                if first {
+                    out.push(label.into());
+                    first = false;
+                }
+                out.push(format!("  {}| {}", item.line, crate::paths::mask_secrets(&item.text)));
+            }
+        }
+        if has_base && (failed || self.errors.total > 0) {
+            out.push(format!("new error signatures vs previous log (normalized, last 16 MiB): {}", self.errors.total));
+        } else if !has_base && self.errors.total > self.errors.items.len() {
+            out.push(format!("error signatures (normalized): {} total", self.errors.total));
+        }
+        out
+    }
+}
+
 /// A single pass over the log: line count, runner summaries from the last 400 lines,
-/// new error lines (compared to `prev`) and the last `tail` lines.
-fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize) -> Scan {
+/// failure details, new error signatures and the requested tail.
+fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize, failed: bool) -> Scan {
     let mut errors = NewErrors::new(8);
     if let Some(mut p) = prev {
         // Only the end of the previous log: drop the start of the truncated line.
@@ -163,9 +224,28 @@ fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize) -> Scan {
     let keep = tail.max(SUMMARY_WINDOW);
     let mut ring: VecDeque<(usize, String)> = VecDeque::new();
     let mut n = 0;
+    let mut details = Vec::new();
+    let mut started = false;
+    let mut seen = if failed { vec![false; FAILURE_DETAILS.len()] } else { Vec::new() };
     for_each_line(BufReader::new(log), MAX_LINE_BYTES, |l| {
         n += 1;
         errors.push(n, l);
+        if seen.contains(&false) {
+            let mut new = false;
+            for kind in FAILURE_DETAILS.matches(l).iter() {
+                // Discard locations from warnings preceding the first failure.
+                if !started && kind < 3 {
+                    details.clear();
+                    seen.fill(false);
+                    started = true;
+                }
+                new |= !seen[kind];
+                seen[kind] = true;
+            }
+            if new {
+                details.push(ErrLine { line: n, text: clip(l.trim(), 240) });
+            }
+        }
         if ring.len() == keep {
             ring.pop_front();
         }
@@ -176,10 +256,10 @@ fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize) -> Scan {
         .filter(|(i, _)| *i + SUMMARY_WINDOW > n)
         .filter(|(_, l)| SUMMARY.iter().any(|re| re.is_match(l)))
         .take(8)
-        .map(|(i, l)| format!("  {i}| {}", clip(l.trim(), 200)))
+        .map(|(i, l)| ErrLine { line: *i, text: clip(l.trim(), 200) })
         .collect();
     let tail = ring.iter().skip(ring.len().saturating_sub(tail)).map(|(_, l)| format!("  {l}")).collect();
-    Scan { lines: n, summary, errors, tail }
+    Scan { lines: n, summary, details, errors, tail }
 }
 
 /// Rotation: last.log -> prev.log, last.log is a symlink to the new log (a copy would double
@@ -214,7 +294,7 @@ fn open_prev(dir: &Private) -> Option<std::fs::File> {
 }
 
 pub fn main(argv: Vec<String>) -> i32 {
-    let Args { tag, question, want, timeout, tail, cmd } = match parse_args(&argv) {
+    let Args { tag, question, digest_override, timeout, tail, cmd } = match parse_args(&argv) {
         Ok(Some(a)) => a,
         Ok(None) => {
             say(USAGE);
@@ -309,64 +389,34 @@ pub fn main(argv: Vec<String>) -> i32 {
     let bytes = dir.open_read(&log_name).and_then(|f| f.metadata()).map(|m| m.len()).unwrap_or(0);
     let prev = open_prev(&dir);
     let has_base = prev.is_some();
-    let Scan { lines, summary, errors, tail: tail_lines } = match dir.open_read(&log_name) {
-        Ok(f) => scan(f, prev, tail),
-        Err(_) => scan(std::io::empty(), prev, tail),
+    let result = match dir.open_read(&log_name) {
+        Ok(f) => scan(f, prev, tail, code != 0),
+        Err(_) => scan(std::io::empty(), prev, tail, code != 0),
     };
-    let (fresh_total, fresh) = (errors.total, errors.items);
 
     let mut report = vec![
-        format!("qrun: {status_text} in {secs:.1} s · {lines} lines, {} KiB", bytes / 1024),
+        format!("qrun: {status_text} in {secs:.1} s · {} lines, {} KiB", result.lines, bytes / 1024),
         format!(
             "log: {}{}",
             log_path.display(),
             if has_base { format!("  (previous run: {})", prev_path.display()) } else { String::new() }
         ),
     ];
-    if !summary.is_empty() {
-        report.push("summary lines from the log:".into());
-        report.extend(summary);
-    }
-    // With no previous run there is nothing to compare against: show error lines as is.
-    if fresh_total > 0 {
-        report.push(if has_base {
-            format!("error lines not seen in the previous run: {fresh_total}")
-        } else {
-            format!("error lines (no previous run with tag \"{tag}\" to compare with): {fresh_total}")
-        });
-        report.extend(fresh.iter().map(|e| format!("  {}| {}", e.line, e.text)));
-    } else if has_base && code != 0 {
-        report.push("no new error lines compared with the previous run".into());
-    }
+    report.extend(result.diagnostics(has_base, code != 0));
     if tail > 0 {
         report.push(format!("last {tail} lines:"));
-        report.extend(tail_lines);
+        report.extend(result.tail);
     }
     say(&report.join("\n"));
 
-    if want == "always" || (want == "auto" && code != 0) {
-        let base_q = "Why did the command fail? For each failure: which check or test, the first error line, the code location (file:line, if the log has it), and whether it looks like a timeout or flakiness.";
-        let q = question.unwrap_or_else(|| {
-            if has_base {
-                format!("{base_q} Also note which failures are new compared with the previous run (see the list of new error lines).")
-            } else {
-                base_q.into()
-            }
-        });
-        let extra = if !has_base {
-            String::new()
-        } else if fresh_total > 0 {
-            let mut s = String::from("Error lines not seen in the previous run (log line number | text):\n");
-            s += &fresh.iter().map(|e| format!("{}| {}", e.line, e.text)).collect::<Vec<_>>().join("\n");
-            if fresh_total > fresh.len() {
-                s += &format!("\n...and {} more", fresh_total - fresh.len());
-            }
-            s + "\nAll other error lines were also in the previous run."
+    if digest_override.unwrap_or(code != 0 || question.is_some()) {
+        let q = question.as_deref().unwrap_or(if code == 0 {
+            "Which checks ran, and what results, warnings or retries does the log report?"
         } else {
-            "No new error lines compared with the previous run: the failures look the same.".into()
-        };
+            "Which checks failed? Show the first error, assertion values and code location for each when present. Do not infer a cause."
+        });
         let file = FileRef { display: format!("{tag}/{}", log_path.file_name().unwrap().to_string_lossy()), real: log_path.clone() };
-        match digest(&q, &[file], &extra, 15) {
+        match digest_run(q, file, &tag) {
             Ok(o) => say(&format!("\n{}", o.text)),
             Err(Error::Down(why)) => {
                 say(&format!("\nQwen digest skipped: {}", Error::Down(why)));
@@ -466,6 +516,51 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
+    #[test]
+    fn last_explicit_digest_switch_wins() {
+        let override_for = |flags: &[&str]| {
+            let mut args = v(flags);
+            args.extend(v(&["--", "false"]));
+            parse_args(&args).unwrap().unwrap().digest_override
+        };
+        assert_eq!(override_for(&[]), None);
+        assert_eq!(override_for(&["--digest"]), Some(true));
+        assert_eq!(override_for(&["--no-digest", "-q", "which test?"]), Some(false));
+        assert_eq!(override_for(&["-q", "which test?", "--digest", "--no-digest"]), Some(false));
+        assert_eq!(override_for(&["--no-digest", "--digest"]), Some(true));
+        assert!(parse_args(&v(&["-q", "", "--", "true"])).is_err());
+        assert!(parse_args(&v(&["-q", "--no-digest", "--", "true"])).is_err());
+        assert!(parse_args(&v(&["-q", "--", "true"])).is_err());
+    }
+
+    #[test]
+    fn warning_location_does_not_hide_the_first_error_location() {
+        let input = b"warning: unused\n --> old.rs:1:1\nerror[E001]: bad\n --> bad.rs:9:1\n";
+        let s = scan(&input[..], None, 0, true);
+        assert_eq!(s.details.iter().map(|e| e.line).collect::<Vec<_>>(), vec![3, 4]);
+    }
+
+    #[test]
+    fn first_failure_details_are_bounded_and_deduplicated() {
+        let input = format!(
+            "FAIL paste.spec.ts\nAssertionError: paste\n  Expected: Список\n  Received: Списки\n    at paste (src/editor.ts:22:3)\n{}{}Tests: 1 failed\n",
+            "    at extra (src/other.ts:41:4)\n".repeat(50), "ok\n".repeat(500)
+        );
+        let mut s = scan(input.as_bytes(), None, 0, true);
+        assert_eq!(s.details.len(), 5);
+        let printed = s.diagnostics(false, true).join("\n");
+        for expected in ["1| FAIL paste.spec.ts", "2| AssertionError: paste", "3| Expected: Список", "4| Received: Списки",
+                         "5| at paste (src/editor.ts:22:3)", "556| Tests: 1 failed"] {
+            assert_eq!(printed.matches(expected).count(), 1, "{printed}");
+        }
+        assert!(!printed.contains("extra"));
+        // An unchanged signature must not suppress the details of a repeated failure.
+        s.errors = NewErrors::new(8);
+        let printed = s.diagnostics(true, true).join("\n");
+        assert!(printed.contains("Expected: Список") && printed.contains("new error signatures"));
+        assert!(scan(input.as_bytes(), None, 0, false).details.is_empty());
+    }
+
     /// Non-numeric or huge --timeout/--tail: exit code 2 before running the command,
     /// not a silently disabled timeout or a panic after it starts.
     #[test]
@@ -509,14 +604,15 @@ mod tests {
         assert!(md.file_type().is_symlink());
         assert_eq!(std::fs::read_link(d.path.join("last.log")).unwrap(), Path::new("20260101-000001-1.log"));
         assert_eq!(std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(d.path.join("20260101-000001-1.log")).unwrap()), 1);
-        let s = scan(d.open_read("20260101-000001-1.log").unwrap(), open_prev(&d), 2);
+        let s = scan(d.open_read("20260101-000001-1.log").unwrap(), open_prev(&d), 2, true);
         assert_eq!(s.lines, 5);
         assert_eq!(s.errors.total, 1);
         assert_eq!((s.errors.items[0].line, s.errors.items[0].text.as_str()), (2, "Error: brand new"));
-        assert_eq!(s.summary, vec!["  4| Tests: 3 passed".to_string()]);
+        assert_eq!(s.summary.len(), 1);
+        assert_eq!((s.summary[0].line, s.summary[0].text.as_str()), (4, "Tests: 3 passed"));
         assert_eq!(s.tail, vec!["  Tests: 3 passed".to_string(), "  last line".to_string()]);
         // a long line is truncated in memory
-        let s = scan(d.open_read("20260101-000001-1.log").unwrap(), None, 5);
+        let s = scan(d.open_read("20260101-000001-1.log").unwrap(), None, 5, true);
         assert_eq!(s.tail[2].len(), 2 + MAX_LINE_BYTES);
         std::fs::remove_dir_all(&base).ok();
     }

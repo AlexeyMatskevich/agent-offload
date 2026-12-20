@@ -17,9 +17,10 @@ Take only the sections for tools you have installed.
 ```markdown
 # Local model offload (MCP server qwen)
 
-- If you need a fact from a log or test/build output longer than ~300 lines or ~20 KB and will not need the text itself afterwards: run the command as `qrun --no-digest -- <command>` (it keeps the log and prints its path) and ask `qwen_digest(question, paths=[log path])` instead of reading the log. (Without `--no-digest`, qrun itself digests a failure when it can reach the model server; inside the sandbox it usually cannot.)
+- Run test suites, builds, browser checks and other commands where you only need the outcome with `qrun -- <command>`. Act on the summary, including the automatic Qwen digest on failure. If a question remains, read the cited lines or ask `qwen_digest(question, paths=[absolute log path])` about the saved log.
+- When a tool saves oversized output to a file, use its path directly for follow-up questions. For an unfamiliar log, check `wc -lc FILE` before reading it. Around 300 lines or 20 KB is a rough guide for choosing `qwen_digest` when you can skip reading the full text.
 - If finding "where X is handled and who calls it" would take 3-10 rg/sed calls in a row: `qwen_locate(question, root=<repo root>)`. Run a single rg for a known name yourself.
-- Rely only on quotes marked [✓]. Read the text you will edit yourself.
+- [✓] covers the source excerpt only. Verify interpretations and check any gaps before inferring absence. Read the text you will edit yourself.
 - Do not use it for reviews, decisions or security questions, or for text you are about to edit. If the model server is not reachable, continue without it and do not start it yourself; tell the user.
 
 # Waiting for long runs
@@ -77,10 +78,11 @@ it was exported at (`exportRev`), and decodes exports to files:
 ````markdown
 # Local model offload (MCP server qwen)
 
-- If you need to learn something from a log or test/build output longer than ~300 lines or ~20 KB, and you will not need the text itself afterwards: save the output to a file (`qrun --no-digest -- <command>` prints the log path) and call `qwen_digest(question, paths=[path])` instead of reading it in full.
+- Run test suites, builds, browser checks and other commands where you only need the outcome with `qrun -- <command>`. Act on the summary, including the automatic Qwen digest on failure. If a question remains, read the cited lines or ask `qwen_digest(question, paths=[absolute log path])` about the saved log.
+- When a tool saves oversized output to a file, use its path directly for follow-up questions. For an unfamiliar log, check `wc -lc FILE` before reading it. Around 300 lines or 20 KB is a rough guide for choosing `qwen_digest` when you can skip reading the full text.
 - If finding "where X is handled and who calls it" would take 3–10 rg/sed calls in a row: `qwen_locate(question, root=<repo root>)`. Run a single rg for a known name yourself.
 - If you do not see the qwen tools, use tool search to look for "qwen". If the server is unavailable or returns an error, continue with rg/sed and mention it in the report; do not start the model server yourself.
-- Rely only on quotes marked [✓]. Read the text you will edit yourself (`sed -n 'A,Bp'`).
+- [✓] covers the source excerpt only. Verify interpretations and check any gaps before inferring absence. Read the text you will edit yourself.
 - Do not use it for reviews, decisions or security questions: a small model loses detail when it retells them.
 
 # Waiting for long runs

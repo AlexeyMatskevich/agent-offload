@@ -16,18 +16,17 @@ use std::path::Path;
 const QDIGEST_USAGE: &str = "qdigest [--lines N] \"question\" file... | -
   command | qdigest \"question\" -
 
-Qwen reads the files (or stdin, saved to a temp file) and answers in at most
-N lines (default 20) with quotes `file:line — \"fragment\"`, each checked
-against the file. Raw files stay on disk.
-Exit code: 3 - some quotes not verified, 69 - the local model server is not reachable.";
+Select up to N source excerpts (default 20, range 1-60). Input from stdin
+is saved to a private file. [✓] marks an excerpt from the masked source.
+The role after [✓] is a model interpretation.
+Exit code: 3 - partial result or invalid selections, 69 - model server unavailable.";
 
 const QLOCATE_USAGE: &str = "qlocate [--root DIR] [--steps N] \"what to find\" [subdirs...]
 
-Qwen searches with ripgrep and reads line ranges (read-only, inside the root;
-default root is the current directory) and returns a list of places
-`path:line — \"fragment\" — role` (it is asked for at most 15). Each quote is
-checked against the file.
-Exit code: 3 - some quotes not verified, 69 - the local model server is not reachable.";
+Search read-only inside the root (default current directory). Return up to
+15 source excerpts with model interpretations. The search stops after 24
+distinct tool calls or two turns without new files or lines.
+Exit code: 3 - partial result or invalid selections, 69 - model server unavailable.";
 
 fn exit_for(e: &client::Error) -> i32 {
     match e {
@@ -43,7 +42,7 @@ pub fn num_arg<T: std::str::FromStr>(v: Option<&String>) -> Option<T> {
 }
 
 fn qdigest(argv: Vec<String>) -> i32 {
-    let mut max_lines = 20;
+    let mut max_lines: usize = 20;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < argv.len() {
@@ -99,10 +98,10 @@ fn qdigest(argv: Vec<String>) -> i32 {
             }
         }
     }
-    match digest::digest(&question, &files, "", max_lines) {
+    match digest::digest(&question, &files, max_lines.clamp(1, 60)) {
         Ok(o) => {
             util::say(&o.text);
-            if o.stats.bad > 0 { 3 } else { 0 }
+            if o.stats.incomplete() { 3 } else { 0 }
         }
         Err(e) => {
             eprintln!("qdigest: {e}");
@@ -155,7 +154,7 @@ fn qlocate(argv: Vec<String>) -> i32 {
     match locate::locate(&question, &root, &rest, steps) {
         Ok(o) => {
             util::say(&o.text);
-            if o.stats.bad > 0 { 3 } else { 0 }
+            if o.stats.incomplete() { 3 } else { 0 }
         }
         Err(e) => {
             eprintln!("qlocate: {e}");
