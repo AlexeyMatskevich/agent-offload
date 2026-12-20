@@ -25,12 +25,14 @@ Take only the sections for tools you have installed.
 
 # Waiting for long runs
 
-- Run a command that takes longer than ~2 minutes (browser checks, the full test suite, `codex exec`) as one Bash call with `run_in_background: true`, preferably as `qrun --tag NAME --timeout SEC -- command`. Do not start it with `setsid nohup … &`: in the sandbox such a process dies with the call.
-- While it runs, do not poll: no `sleep N; tail …`, `cat …/tasks/*.output`, `ls *.done`, `pgrep codex`. Do other work; if there is none, end the turn: the notification will call you again. After the notification, read the result once.
+- For a potentially long command, run `qrun --watch ID -- command` with Bash `run_in_background: true`. Pick a fresh ID for each run (1–64 ASCII letters, digits, `-` or `_`). Keep this call alive. Detached commands such as `setsid nohup … &` can die when the sandbox call ends.
+- If a results file changes with each completed step, add `--progress-file FILE` before `--`. Direct `cargo mutants` runs detect it automatically unless the output path comes from a config file.
+- Start `bwait --qrun ID` in a second background Bash call with the same `PATH` and `QRUN_DIR`. Do other work or yield until notified. As a subagent, wait in the foreground with `timeout: 600000` on the `bwait` call. A final answer kills your background jobs.
+- For multi-hour background waits, add `--max 129600` to `bwait` if the runner allows 36 hours. For remote jobs, run both calls on the worker as the same user with one persistent `QRUN_DIR` outside the synchronized tree.
+- On exit 76 (`ATTENTION`), inspect the report. The command keeps running. To continue, use `bwait --qrun ID --after N` with the reported event number. On 75 (default wait 280 s), repeat the same wait. On 4 (missing or stale state), check the original call. On 0 or 1, collect the original `qrun` result once for the exact exit code, summary and any digest.
 - Wait for another process's signal (a `.done` file, a line in its log) with one background command: `bwait --file X.done --code-file X.done --log X.log --max 1800 --tail 5` or `bwait --log L --until 'RE' --max 1800`. Exit code 75 means the work is still running: run the same command again.
-- In a subagent, the final answer kills background jobs. So run a command of up to 10 minutes in the foreground with `timeout: 600000`. Run a longer one in the background with `; echo "exit $?" > X.done` appended, and wait in the foreground: `bwait --file X.done --code-file X.done --max 540` with `timeout: 600000`.
 - Use Monitor only for events during a run. Do not restart it just to get one result.
-- Does not apply to commands shorter than ~2 minutes. This rule is only about waiting: read the result, report, log and code as the work requires.
+- Run short commands normally. Avoid polling logs or processes while waiting.
 
 # Searching markdown
 
@@ -87,13 +89,17 @@ it was exported at (`exportRev`), and decodes exports to files:
 
 # Waiting for long runs
 
-- Run a long command as one `exec_command`, preferably as `qrun --tag NAME -- command`: then the output holds only the summary. If you get a `session_id` back, wait in a separate cell:
+- Start a potentially long command with `qrun --watch ID -- command` in `exec_command` with a short initial yield. Pick a fresh ID for each run (1–64 ASCII letters, digits, `-` or `_`). If the call returns a `session_id`, save it and run `bwait --qrun ID` in a separate `exec_command` with the same `PATH` and `QRUN_DIR`.
+- If a results file changes with each completed step, add `--progress-file FILE` before `--`. Direct `cargo mutants` runs detect it automatically unless the output path comes from a config file.
+- For multi-hour background waits, add `--max 129600` to `bwait` if the runner allows 36 hours. For remote jobs, run both calls on the worker as the same user with one persistent `QRUN_DIR` outside the synchronized tree.
+- If `bwait` returns a session, wait on that session using its own `session_id` as WAIT_SESSION below.
   ```
   // @exec: {"yield_time_ms": 310000}
-  const r = await tools.write_stdin({session_id: ID, chars: "", yield_time_ms: 300000, max_output_tokens: 2000});
+  const r = await tools.write_stdin({session_id: WAIT_SESSION, chars: "", yield_time_ms: 300000, max_output_tokens: 2000});
   text(r.output); text(r.exit_code ?? "still running");
   ```
-  The poll returns as soon as the process exits. Repeat until `exit_code` appears. Check with `??`, not `if (r.exit_code)`: exit code 0 is falsy.
+  Repeat until `exit_code` appears. Zero is a valid exit code.
+- On `bwait` exit 76 (`ATTENTION`), inspect the report. The command keeps running. To continue, use `bwait --qrun ID --after N` with the reported event number. On 75 (default wait 280 s), repeat the same wait. On 4 (missing or stale state), check the original session. On 0 or 1, collect the original `qrun` session with `write_stdin` for the exact exit code, summary and any digest.
 - Do not poll with `yield_time_ms` below 60000, and do not put `tail`, `uptime`, `date` or code reading into the poll cell. If the cell went to the background anyway, wait for it with `wait` and `yield_time_ms: 300000`.
 - Wait for another process's signal (a `.done` file, a line in its log, a PID) with one command in `exec_command`: `bwait --file X.done --code-file X.done --log X.log --max 3600`, or `--log L --until 'RE'`, or `--pid N`. Then poll as above. Exit codes: 0 done, 1 the job failed (its code is in the first line), 75 time is up: run the same command again.
 - Does not apply to short commands. This rule is only about waiting: read the result, report and code as the work requires.

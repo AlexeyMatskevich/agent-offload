@@ -38,7 +38,7 @@ The symlink name or the first argument to `agent-offload` selects the
 command (`run`, `digest`, `locate` or `mcp`).
 
 ```
-qrun [--tag NAME] [--question "question"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
+qrun [--tag NAME] [--watch ID|--no-watch] [--progress-file FILE] [--question "question"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
 qdigest [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] "question"
 qdigest [--lines N] [--prefilter REGEX] "question" file... | -
 qlocate [--root DIR] [--steps N] "what to find" [subdirs...]
@@ -53,6 +53,13 @@ and new error signatures compared with the previous run under the same tag.
 On failure it also looks for the first failed test, error, assertion values,
 source location and stack frame. These are pattern matches and may be incomplete.
 
+For comparison, `qrun` scans the last 16 MiB of the previous log. It keeps
+up to 4,096 distinct normalized error signatures and 512 KiB of signature
+text per log, allowing extra space for the first eight examples from the
+current run. If the current log exceeds the budget, the count is a lower
+bound. If the previous log exceeds it, the report flags the skipped
+comparison and lists errors from the current run.
+
 Run tests, builds and browser checks with `qrun -- <command>`. By default,
 successful runs end with the local report. On a nonzero exit, Qwen also
 analyzes the saved log and returns cited excerpts. If analysis fails, the
@@ -62,6 +69,11 @@ The model sees a stable per-tag log label so identical input can reuse the
 server's prompt cache. Citations still identify the actual timestamped log.
 When the backend reports cache usage for each request, the digest shows
 the number of cached input tokens over the total for that run.
+
+To prepare a digest, `qrun` streams the finished log. When the input exceeds
+the budget, it keeps the beginning, a rolling window at the end and selected
+diagnostic lines from the middle. The digest flags gaps. Verified excerpts
+keep their original line numbers.
 
 - A single string after `--` is run with `bash -o pipefail -c`.
 - `--digest` or `--question` (`-q`) requests analysis even on success. A
@@ -74,11 +86,94 @@ the number of cached input tokens over the total for that run.
 - Exit code: the command's own; 128+N if it was killed by signal N, 124 on
   timeout, 127 if it could not start, 2 on bad arguments (including a
   non-numeric `--timeout` or `--tail`) or an unusable log directory.
-- Logs: `$QRUN_DIR/<tag>/` (default `$TMPDIR/qrun/<tag>/`, or `/tmp/qrun/<tag>/`
-  without `TMPDIR`), at most 10 timestamped logs per tag; `last.log` and
-  `prev.log` are symlinks to the latest two. Without `--tag`, the tag is the
-  first words of the command plus a short hash of the working directory and
-  the full command.
+- Logs live in `$QRUN_DIR/<tag>/` (default `$TMPDIR/qrun/<tag>/`, or
+  `/tmp/qrun/<tag>/` without `TMPDIR`). The links `last.log` and `prev.log`
+  point to the latest and previous logs when available. Without `--tag`,
+  the tag combines the first words of the command with a short hash of
+  the working directory and the full command.
+- At command completion, `qrun` removes the oldest eligible logs first to
+  keep up to 10 per tag and 1 GiB across all tags in `QRUN_DIR`. The current
+  log and any logs still in use by other `qrun` processes stay intact, so
+  usage can exceed these limits until a later run.
+
+#### Waiting for long runs
+
+`qrun -- command` monitors progress automatically and prints a generated ID
+if the command is still running after about a second. To start waiting
+immediately, choose a fresh ID for each run (1–64 ASCII letters, digits,
+`-` or `_`). For best compatibility, start with a letter or digit. You can
+reuse the same `--tag` for comparisons.
+
+```sh
+qrun --watch editor-83b762 --tag editor -- cargo test
+```
+
+Keep that call alive. In a separate call with the same `PATH` and `QRUN_DIR`, run
+
+```sh
+bwait --qrun editor-83b762
+```
+
+For a 36-hour background wait, use `bwait --qrun ID --max 129600` if the
+runner allows it. `--max` accepts up to 604800 s. Alerts and completion end
+the wait early. For remote jobs, run both commands on the worker as the same user.
+Set the same persistent `QRUN_DIR` outside the synchronized tree in both
+calls, since `nix develop` can change `TMPDIR`.
+
+| `bwait --qrun ID [--after N] [--max SEC]` exit | What to do |
+|---|---|
+| 76 (`ATTENTION`) | Inspect the report. The command keeps running. To wait for the next event or completion, use `bwait --qrun ID --after N` with the printed event number. |
+| 75 | The wait expired (default 280 s). Repeat the same wait, including any `--after N`. |
+| 4 | Watch state is missing or stale. Check the original call, ID and `QRUN_DIR`. |
+| 0 / 1 | The command succeeded / failed. Collect the original `qrun` result for the exact exit code, summary and any digest. |
+
+The first background check runs after 60 seconds. Short commands normally
+finish before that. The interval between later checks depends on the median
+of the last five successful monitored runs under the same tag in `QRUN_DIR`
+(at least two samples) and how long the current command has been running.
+No duration hint or log format is required.
+
+| Expected duration | Interval after the first check |
+|---|---|
+| Usually finishes within a minute | 30 seconds until five minutes of runtime, then two minutes |
+| Between a minute and an hour, or no history yet | Two minutes |
+| Usually takes an hour or more, or already running for an hour | Five minutes |
+
+Set `QRUN_WATCH_INTERVAL` to override the adaptive interval. History stores
+only whole seconds in the tag directory. Failed or timed-out commands and
+the time spent processing their logs do not affect the estimate.
+
+If the job writes results as it advances, add `--progress-file FILE` before
+`--`. The file can appear after launch. `qrun` checks only the metadata of
+a nonempty regular file. File changes and log activity are independent hints.
+
+`qrun --watch ID -- cargo mutants ...` tracks `mutants.out/outcomes.json`
+automatically, respecting `-o`, `--output` and `CARGO_MUTANTS_OUTPUT`. For
+a shell wrapper or an output directory set in a config file, specify
+`--progress-file` explicitly.
+
+The watcher asks Qwen on schedule even when a counter advances, the log
+keeps growing or the results file changes. It samples `/proc` for a
+baseline, an assessment or an alert, tracking CPU and I/O across visible
+members of the command's Linux process group. Qwen gets the program's
+basename, historical duration, group and progress statistics and up to 12
+clipped, sanitized log lines. It can compare these with two previous
+observations, each retaining statistics and at most two log lines. The first
+request uses samples from startup and midway through the initial interval
+when available. Each background
+`WAKE` or `WAIT` decision has a 5 s timeout. New output cannot cancel a
+`WAKE`. Repeated `WAKE` decisions are coalesced until a `WAIT`.
+
+If Qwen is unavailable, disabled or times out, local checks alert after
+120 s of silence and inactivity, 90 s without progress with at least 12
+repeated lines, or 300 s without progress. The watcher warns once per
+stall. At the limit (default 600 s without progress) it always alerts,
+even if the CPU is busy or Qwen says `WAIT`. This serves as a reminder
+if an earlier warning already fired.
+
+An alert never stops the command. Use `--timeout` for an explicit deadline.
+`--no-watch` disables monitoring and preserves the automatic failure digest.
+`--no-digest` skips Qwen checks and the digest but keeps local monitoring.
 
 ### qdigest
 
@@ -375,7 +470,11 @@ All are optional.
 | `QWEN_TOOLS_ROOTS_EXTRA` | unset | Colon-separated directories added to the roots (default or `QWEN_TOOLS_ROOTS`). |
 | `QWEN_START_HINT` | unset | Text added to "model server is not reachable" errors, telling the user how to start it (e.g. `systemctl --user start llama-server`). Agents are told not to start it themselves. |
 | `QWEN_RG` | `rg` on `PATH` (the Nix build bakes in ripgrep's store path) | ripgrep binary for `qlocate` and `qdigest` discovery. |
-| `QRUN_DIR` | `$TMPDIR/qrun` or `/tmp/qrun` | `qrun` log directory. |
+| `QRUN_DIR` | `$TMPDIR/qrun` or `/tmp/qrun` | Shared directory for `qrun` logs and watch state. |
+| `QRUN_MAX_LOG_BYTES` | `1073741824` | Total log budget in bytes across tags. Set to `0` to disable the byte limit and keep the 10-log limit per tag. |
+| `QRUN_WATCH_AFTER` | `60` | Seconds from launch to the first scheduled assessment. All three watch settings take positive whole seconds. |
+| `QRUN_WATCH_INTERVAL` | adaptive | Set a fixed number of seconds between assessments to override the 30, 120 or 300 second interval. |
+| `QRUN_WATCH_LIMIT` | `600` | Seconds without observed progress before a mandatory alert. |
 | `TMPDIR` | `/tmp` | Parent of the private `qrun` and `qdigest` directories. |
 | `HTTP_PROXY` / `http_proxy` | unset | Used only when the direct connection to the model server is refused or unreachable, and only if the proxy is on this machine (sandbox proxies). A remote proxy is never used. |
 
@@ -467,7 +566,7 @@ is in its header comment.
 
 | Command | What it does |
 |---|---|
-| `bwait` | Blocking wait for a run started elsewhere: a `.done` file (`--file`, `--code-file`), a log line (`--log L --until RE`, `--fail RE`), a PID (`--pid`), or a job started with `bwait start NAME -- cmd`. Prints a short summary. Exit codes: 0 done, 1 job failed, 3 `--fail` matched, 4 process vanished without a code, 75 `--max` reached (run the same command again), 2 bad arguments. |
+| `bwait` | Use [`--qrun ID`](#waiting-for-long-runs) for a progress alert (76) or completion. Other modes wait for a `.done` file (`--file`, `--code-file`), a log line (`--log L --until RE`, `--fail RE`), a PID (`--pid`), or a job started with `bwait start NAME -- cmd`. They return 0 on completion, 1 on job failure, 3 for a `--fail` match, 4 if the process vanished without a code, 75 on reaching `--max` (repeat the wait), 2 for bad arguments. |
 | `rgs` | Windows of ±80 characters around each match, up to 10 matches per file and 40 in total, with a summary of omitted matches. Use `--per-file N --max N` for N occurrences in one file. |
 | `gstat` | Like `git diff --stat`, but binary files (PNG snapshots and the like) are folded into one counter line. `gstat --show REV` for one commit. |
 | `qps` | Process search (`qps PATTERN`, `qps -x NAME`) that leaves out your own wrapper, cuts lines to 160 characters and folds child processes into a counter. |

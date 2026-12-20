@@ -48,9 +48,9 @@ kill $p 2>/dev/null; wait 2>/dev/null
 
 # 8. job killed before writing its code: 4
 "$B" start killed -- sleep 30 >/dev/null
-sleep 0.5; read -r kp _ < "$BWAIT_DIR/killed.pid"; kill -9 "$kp"   # .pid holds "PID starttime"
+sleep 0.5
+read -r kp _ < "$BWAIT_DIR/killed.pid" && [[ $kp =~ ^[1-9][0-9]+$ ]] && kill -KILL -- "-$kp"   # only the test session created by setsid
 out=$("$B" killed --max 30); expect vanished 4 $? "$out" 'vanished without an exit code'
-pkill -f 'sleep 30$' 2>/dev/null
 
 # 9. several jobs at once: one failed -> 1, a code for each
 "$B" start a -- bash -c 'sleep 1; exit 0' >/dev/null
@@ -122,5 +122,11 @@ out=$("$B" --file "$W/нет такого/x.done" --max 1 2>&1); expect typo-dir
 "$B" start reuse -- 'sleep 1' >/dev/null; sleep 2; read -r rp _ < "$BWAIT_DIR/reuse.pid"; rm -f "$BWAIT_DIR/reuse.code"
 echo "$$ 1" > "$BWAIT_DIR/reuse.pid"   # PID of a live process (this shell), but a different starttime
 out=$("$B" reuse --max 5 --tail 0); expect pid-reuse 4 $? "$out" 'vanished without an exit code'
+
+# The scripts package can be tested without installing the Rust package.
+printf '#!%s\nprintf "%%s\\n" "$@"\nexit 76\n' "$(command -v bash)" > "$W/qrun"
+chmod +x "$W/qrun"
+out=$(PATH="$W:$PATH" "$B" --qrun unique-14 --after 2 --max 0)
+expect qrun-watch 76 $? "$out" '^--wait\nunique-14\n--after\n2\n--max\n0$'
 
 echo "total: $pass PASS, $fail FAIL"; rm -rf "$BWAIT_DIR"; [ $fail -eq 0 ]

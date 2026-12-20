@@ -2,6 +2,7 @@
 
 mod prefilter;
 mod discovery;
+mod stream;
 pub use discovery::{discover, validate_glob};
 pub use prefilter::compile as compile_prefilter;
 
@@ -33,6 +34,7 @@ pub struct Outcome {
 struct Chunk {
     file: String,
     ids: Range<usize>,
+    sparse: bool,
 }
 
 // Budget the source by Unicode characters, allowing space for each ID.
@@ -91,22 +93,27 @@ impl Input {
     // Never merge across files or gaps. Adjacent chunks share up to three
     // rows with the same IDs so a failure and its stack can stay together.
     fn add_span(&mut self, file: &str, text: &str, first: usize, limit: usize) {
+        self.add_rows(file, text.lines().enumerate().map(|(i, s)| (first + i, s)), limit, false);
+    }
+
+    fn add_rows<'a>(&mut self, file: &str, rows: impl Iterator<Item = (usize, &'a str)>, limit: usize, sparse: bool) {
         let mut ids = 0..0;
         let mut used = 0;
-        let width = limit.saturating_sub(10).clamp(1, 360);
-        for (idx, line) in text.lines().enumerate() {
+        let overhead = if sparse { 24 } else { 10 };
+        let width = limit.saturating_sub(overhead).clamp(1, 360);
+        for (physical, line) in rows {
             let mut rest = line;
             while !rest.is_empty() {
                 let cut = rest.char_indices().nth(width).map_or(rest.len(), |(k, _)| k);
                 let part = &rest[..cut];
-                let id = self.evidence.add(file, first + idx, part);
-                let size = part.chars().count() + 10;
+                let id = self.evidence.add(file, physical, part);
+                let size = part.chars().count() + overhead;
                 if !ids.is_empty() && used + size > limit {
-                    self.chunks.push(Chunk { file: file.into(), ids: ids.clone() });
+                    self.chunks.push(Chunk { file: file.into(), ids: ids.clone(), sparse });
                     let mut start = id;
                     used = 0;
                     for prev in ids.clone().rev().take(3) {
-                        let n = self.evidence.text(prev).chars().count() + 10;
+                        let n = self.evidence.text(prev).chars().count() + overhead;
                         if n + used + size > limit || n + used > limit / 4 { break; }
                         used += n;
                         start = prev;
@@ -125,15 +132,22 @@ impl Input {
             }
         }
         if !ids.is_empty() {
-            self.chunks.push(Chunk { file: file.into(), ids });
+            self.chunks.push(Chunk { file: file.into(), ids, sparse });
         }
     }
 
     fn prompt(&self, chunk: &Chunk) -> String {
         use std::fmt::Write;
         let mut s = format!("File: {}\n", chunk.file);
+        if chunk.sparse {
+            s.push_str("Separate diagnostic excerpts, possibly nonconsecutive. L numbers refer to the original log.\n");
+        }
         for id in chunk.ids.clone() {
-            let _ = writeln!(s, "{id}| {}", self.evidence.text(id));
+            if chunk.sparse {
+                let _ = writeln!(s, "{id}| [L{}] {}", self.evidence.line(id), self.evidence.text(id));
+            } else {
+                let _ = writeln!(s, "{id}| {}", self.evidence.text(id));
+            }
         }
         if let Some(ext) = Path::new(&chunk.file).extension()
             && (ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv")) {
@@ -263,11 +277,11 @@ pub fn digest(question: &str, files: &[FileRef], max_lines: usize, pattern: Opti
     digest_inner(question, files, max_lines, None, pattern)
 }
 
-pub fn digest_run(question: &str, file: FileRef, tag: &str) -> Result<Outcome, Error> {
-    digest_inner(question, &[file], 15, Some(tag), None)
+pub fn digest_run(question: &str, file: FileRef, tag: &str, diagnostics: &[usize]) -> Result<Outcome, Error> {
+    digest_inner(question, &[file], 15, Some((tag, diagnostics)), None)
 }
 
-fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run_tag: Option<&str>, pattern: Option<&regex::Regex>) -> Result<Outcome, Error> {
+fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run: Option<(&str, &[usize])>, pattern: Option<&regex::Regex>) -> Result<Outcome, Error> {
     if files.is_empty() {
         return Err(Error::Other("no files given".into()));
     }
@@ -278,6 +292,11 @@ fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run_tag: Op
     let mut focus = pattern.map(|re| prefilter::Focus::new(re, chunk_size, question));
     for f in files {
         let (file, _) = open_checked(&f.real.to_string_lossy(), Path::new("/"), Kind::File).map_err(Error::Other)?;
+        if let Some((_, diagnostics)) = run {
+            stream::add_log(&mut input, &f.display, file, per_file, chunk_size, diagnostics)
+                .map_err(|e| Error::Other(format!("{}: {e}", f.display)))?;
+            continue;
+        }
         let (raw, first, skipped) = read_text_with_coverage(file, 64 << 20).map_err(|e| Error::Other(format!("{}: {e}", f.display)))?;
         if skipped != 0 {
             input.gaps.push(format!("{}: first {skipped} bytes skipped, retained text starts on line {first}", f.display));
@@ -289,7 +308,7 @@ fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run_tag: Op
             focus.add(&input, start, &masked, first);
         }
     }
-    if let Some(tag) = run_tag { input.label_run(tag); }
+    if let Some((tag, _)) = run { input.label_run(tag); }
 
     let usage = Mutex::new(Usage::default());
     let effort = client::Task::Digest.effort();

@@ -16,7 +16,14 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "qrun [--tag NAME] [--question \"question\"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
+mod events;
+mod history;
+mod progress;
+mod retention;
+mod telemetry;
+mod watch;
+
+pub const USAGE: &str = "qrun [--tag NAME] [--question \"question\"] [--digest|--no-digest] [--timeout SEC] [--tail N] [--watch ID|--no-watch] [--progress-file FILE] -- command [args]
 
 Saves the full log and prints the exit status, time, log size, test summary,
 first failure details and new error signatures compared with the previous run.
@@ -25,7 +32,20 @@ analysis even on success. --no-digest disables it even on failure. The last
 explicit --digest or --no-digest wins, including when a question is given.
 A single string after -- is run with bash -o pipefail -c.
 
-Logs: $QRUN_DIR (default $TMPDIR/qrun or /tmp/qrun)/<tag>/, plus last.log and prev.log.";
+Watch long runs automatically. Use --watch ID for a fresh, known ID and
+bwait --qrun ID [--after N] [--max SEC] in a second shell sharing QRUN_DIR.
+An alert (76) leaves the command running. Only --timeout stops it.
+--no-watch disables monitoring. --no-digest also suppresses watch model calls.
+--progress-file FILE tracks result updates without reading the file. Automatic
+for cargo mutants (mutants.out/outcomes.json in the output directory).
+First check after QRUN_WATCH_AFTER=60 seconds, then every 30s for delayed
+short jobs, 2m for medium jobs, 5m for hour-scale jobs (based on successful
+tag history and elapsed time). Set QRUN_WATCH_INTERVAL for a fixed period.
+QRUN_WATCH_LIMIT=600 seconds without observed progress forces an alert.
+
+Logs: $QRUN_DIR (default $TMPDIR/qrun or /tmp/qrun)/<tag>/, plus last.log and prev.log.
+Keep up to ten logs per tag and 1 GiB across tags (QRUN_MAX_LOG_BYTES, 0 disables
+the byte limit). Protect running jobs and always keep the current log in full.";
 
 /// Summary lines of known runners (node:test, vitest, jest, playwright, mocha, pytest, cargo, tsc).
 static SUMMARY: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -57,13 +77,18 @@ struct Args {
     digest_override: Option<bool>,
     timeout: u64,
     tail: usize,
+    watch: watch::Mode,
+    progress: Option<PathBuf>,
     cmd: Vec<String>,
 }
 
 /// Parses arguments before running the command. Ok(None) means print help;
 /// Err means an invalid argument (exit code 2).
 fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
-    let mut a = Args { tag: None, question: None, digest_override: None, timeout: 0, tail: 0, cmd: Vec::new() };
+    let mut a = Args {
+        tag: None, question: None, digest_override: None, timeout: 0, tail: 0,
+        watch: watch::Mode::Auto, progress: None, cmd: Vec::new(),
+    };
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -78,12 +103,31 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
             "--question" | "-q" => {
                 i += 1;
                 let q = argv.get(i).filter(|q| !q.trim().is_empty() && !matches!(q.as_str(),
-                    "--" | "--tag" | "--question" | "-q" | "--digest" | "--no-digest" | "--timeout" | "--tail" | "-h" | "--help"
+                    "--" | "--tag" | "--question" | "-q" | "--digest" | "--no-digest" | "--timeout" | "--tail" |
+                    "--watch" | "--no-watch" | "--progress-file" | "-h" | "--help"
                 )).ok_or("--question needs a non-empty question")?;
                 a.question = Some(q.clone());
             }
             "--digest" => a.digest_override = Some(true),
             "--no-digest" => a.digest_override = Some(false),
+            "--progress-file" => {
+                i += 1;
+                let file = argv.get(i).filter(|s| !s.is_empty() && !s.starts_with("--")).ok_or("--progress-file needs a path")?;
+                if a.progress.replace(PathBuf::from(file)).is_some() {
+                    return Err("choose one --progress-file".into());
+                }
+            }
+            "--watch" | "--no-watch" => {
+                if !matches!(a.watch, watch::Mode::Auto) {
+                    return Err("choose --watch ID or --no-watch once".into());
+                }
+                a.watch = if argv[i] == "--watch" {
+                    i += 1;
+                    watch::Mode::Named(argv.get(i).filter(|s| !s.starts_with("--")).ok_or("--watch needs a unique ID")?.clone())
+                } else {
+                    watch::Mode::Off
+                };
+            }
             "--timeout" => {
                 i += 1;
                 a.timeout = crate::num_arg(argv.get(i))
@@ -104,6 +148,9 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
     }
     if a.cmd.is_empty() {
         return Err("no command given".into());
+    }
+    if a.progress.is_some() && matches!(a.watch, watch::Mode::Off) {
+        return Err("--progress-file needs monitoring enabled".into());
     }
     Ok(Some(a))
 }
@@ -194,10 +241,15 @@ impl Scan {
                 out.push(format!("  {}| {}", item.line, crate::paths::mask_secrets(&item.text)));
             }
         }
-        if has_base && (failed || self.errors.total > 0) {
-            out.push(format!("new error signatures vs previous log (normalized, last 16 MiB): {}", self.errors.total));
-        } else if !has_base && self.errors.total > self.errors.items.len() {
-            out.push(format!("error signatures (normalized): {} total", self.errors.total));
+        if self.errors.base_incomplete {
+            out.push("previous log exceeded the signature budget, comparison skipped".into());
+        }
+        let compared = has_base && !self.errors.base_incomplete;
+        let prefix = if self.errors.incomplete { "at least " } else { "" };
+        if compared && (failed || self.errors.total > 0) {
+            out.push(format!("new error signatures vs previous log (normalized, last 16 MiB): {prefix}{}", self.errors.total));
+        } else if !compared && (self.errors.incomplete || self.errors.total > self.errors.items.len()) {
+            out.push(format!("error signatures (normalized): {prefix}{} total", self.errors.total));
         }
         out
     }
@@ -264,7 +316,7 @@ fn scan(log: impl Read, prev: Option<std::fs::File>, tail: usize, failed: bool) 
 
 /// Rotation: last.log -> prev.log, last.log is a symlink to the new log (a copy would double
 /// disk usage; a hard link won't do: in /tmp a file with nlink > 1 cannot
-/// be read). At most 10 logs per tag. Everything goes through the directory descriptor.
+/// be read). Retention runs separately under the same lock.
 fn rotate(dir: &Private, log_name: &str) {
     if dir.exists("last.log") {
         let _ = dir.rename("last.log", "prev.log");
@@ -273,17 +325,6 @@ fn rotate(dir: &Private, log_name: &str) {
         let _ = dir.remove("last.log");
     }
     let _ = dir.symlink(log_name, "last.log");
-    if let Ok(names) = dir.names() {
-        let mut old: Vec<_> = names
-            .into_iter()
-            .filter(|n| n.len() > 15 && n.as_bytes()[8] == b'-' && n.ends_with(".log") && n[..8].bytes().all(|b| b.is_ascii_digit()))
-            .collect();
-        old.sort();
-        let excess = old.len().saturating_sub(10);
-        for n in &old[..excess] {
-            let _ = dir.remove(n);
-        }
-    }
 }
 
 /// Previous log: prev.log is a symlink to a log in the same directory (or a regular file
@@ -294,7 +335,10 @@ fn open_prev(dir: &Private) -> Option<std::fs::File> {
 }
 
 pub fn main(argv: Vec<String>) -> i32 {
-    let Args { tag, question, digest_override, timeout, tail, cmd } = match parse_args(&argv) {
+    if argv.first().is_some_and(|arg| arg == "--wait") {
+        return events::wait(&argv[1..]);
+    }
+    let Args { tag, question, digest_override, timeout, tail, watch, progress, cmd } = match parse_args(&argv) {
         Ok(Some(a)) => a,
         Ok(None) => {
             say(USAGE);
@@ -316,18 +360,25 @@ pub fn main(argv: Vec<String>) -> i32 {
             format!("{}-{:06x}", slug(&cmdline.split_whitespace().take(3).collect::<Vec<_>>().join(" ")), h & 0xffffff)
         }
     };
-    let dir = match log_dir(&tag) {
+    let limit = match retention::limit() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("qrun: {e}");
+            return 2;
+        }
+    };
+    let (root, dir) = match directories(&tag) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("qrun: {e}");
             return 2;
         }
     };
-    // Name includes the pid: two runs with the same tag in the same second won't overwrite each other.
-    let log_name = format!("{}-{}.log", stamp(), std::process::id());
+    // PID namespaces can share a log directory, so include sub-second time too.
+    let log_name = format!("{}-{}.log", stamp(), crate::util::run_id());
     let log_path = dir.path.join(&log_name);
     let prev_path = dir.path.join("prev.log");
-    let log = match dir.create_new(&log_name).map(cap_std::fs::File::into_std) {
+    let log = match retention::create(&root, &dir, &log_name) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("qrun: {}: {e}", log_path.display());
@@ -335,6 +386,16 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     };
 
+    let checkpoint = progress.or_else(|| progress::mutants_path(&cmd));
+    let expected = if matches!(watch, watch::Mode::Off) { None } else { history::expected(&dir) };
+    let mut observer = match watch::Observer::prepare(watch, &log_path, digest_override != Some(false), checkpoint, expected) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = dir.remove(&log_name);
+            eprintln!("qrun: {e}");
+            return 2;
+        }
+    };
     let mut command = if cmd.len() == 1 {
         let mut c = Command::new("bash");
         c.args(["-o", "pipefail", "-c", &cmd[0]]);
@@ -354,6 +415,9 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
         Ok(mut child) => {
             let pg = Pid::from_raw(child.id() as i32);
+            if let Some(o) = &mut observer {
+                o.attach(child.id(), dir.open_read(&log_name).ok(), command.get_program());
+            }
             let deadline = (timeout > 0).then(|| started.checked_add(Duration::from_secs(timeout))).flatten();
             let mut timed_out = false;
             let status = loop {
@@ -362,6 +426,9 @@ pub fn main(argv: Vec<String>) -> i32 {
                     Ok(None) => {}
                     Err(e) => {
                         eprintln!("qrun: {e}");
+                        if let Some(o) = observer {
+                            o.finish(2);
+                        }
                         return 2;
                     }
                 }
@@ -371,6 +438,11 @@ pub fn main(argv: Vec<String>) -> i32 {
                 {
                     timed_out = true;
                     stop_group(&mut child, pg);
+                } else if let Some(o) = &mut observer
+                    && let Err(e) = o.tick(started.elapsed().as_secs())
+                {
+                    eprintln!("qrun: monitoring stopped: {e}");
+                    observer = None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
@@ -383,12 +455,16 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     };
     let secs = started.elapsed().as_secs_f64();
-    drop(log);
-
-    rotate(&dir, &log_name);
-    let bytes = dir.open_read(&log_name).and_then(|f| f.metadata()).map(|m| m.len()).unwrap_or(0);
-    let prev = open_prev(&dir);
+    if let Some(o) = observer {
+        o.finish(code);
+        if code == 0 {
+            history::record(&dir, secs.ceil() as u64);
+        }
+    }
+    let bytes = log.metadata().map(|m| m.len()).unwrap_or(0);
+    let prev = retention::publish(&root, &dir, &log_name, bytes, limit);
     let has_base = prev.is_some();
+    let previous_retained = has_base && dir.exists("prev.log");
     let result = match dir.open_read(&log_name) {
         Ok(f) => scan(f, prev, tail, code != 0),
         Err(_) => scan(std::io::empty(), prev, tail, code != 0),
@@ -399,7 +475,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         format!(
             "log: {}{}",
             log_path.display(),
-            if has_base { format!("  (previous run: {})", prev_path.display()) } else { String::new() }
+            if previous_retained { format!("  (previous run: {})", prev_path.display()) } else { String::new() }
         ),
     ];
     report.extend(result.diagnostics(has_base, code != 0));
@@ -416,7 +492,8 @@ pub fn main(argv: Vec<String>) -> i32 {
             "Which checks failed? Show the first error, assertion values and code location for each when present. Do not infer a cause."
         });
         let file = FileRef { display: format!("{tag}/{}", log_path.file_name().unwrap().to_string_lossy()), real: log_path.clone() };
-        match digest_run(q, file, &tag) {
+        let diagnostics: Vec<_> = result.details.iter().chain(&result.summary).chain(&result.errors.items).map(|row| row.line).collect();
+        match digest_run(q, file, &tag, &diagnostics) {
             Ok(o) => say(&format!("\n{}", o.text)),
             Err(Error::Down(why)) => {
                 say(&format!("\nQwen digest skipped: {}", Error::Down(why)));
@@ -459,11 +536,20 @@ fn fnv(s: &str) -> u64 {
 /// Tag's log directory: <QRUN_DIR or $TMPDIR/qrun or /tmp/qrun>/<tag>, both levels private
 /// (0700, owned by us, not a symlink), otherwise refuse with a hint.
 fn log_dir(tag: &str) -> Result<Private, String> {
-    let root = std::env::var_os("QRUN_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| tmp_root().join("qrun"));
-    log_dir_at(&root, tag)
+    directories(tag).map(|(_, dir)| dir)
 }
 
+fn directories(tag: &str) -> Result<(Private, Private), String> {
+    let root = std::env::var_os("QRUN_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| tmp_root().join("qrun"));
+    directories_at(&root, tag)
+}
+
+#[cfg(test)]
 fn log_dir_at(root: &Path, tag: &str) -> Result<Private, String> {
+    directories_at(root, tag).map(|(_, dir)| dir)
+}
+
+fn directories_at(root: &Path, tag: &str) -> Result<(Private, Private), String> {
     let fix = "set TMPDIR (or QRUN_DIR) to a directory that only you can write, e.g. TMPDIR=$XDG_RUNTIME_DIR";
     let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else {
         return Err(format!("bad log directory {}; {fix}", root.display()));
@@ -475,7 +561,8 @@ fn log_dir_at(root: &Path, tag: &str) -> Result<Private, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let top = open_in(parent, name, fix)?;
-    private_in(&top.dir, &top.path, tag, fix)
+    let child = private_in(&top.dir, &top.path, tag, fix)?;
+    Ok((top, child))
 }
 
 #[cfg(test)]

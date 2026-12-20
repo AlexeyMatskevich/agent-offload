@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# bwait — blocking wait for a background run with a short summary. Only bash and coreutils.
+# bwait — blocking wait for a background run. The --qrun mode uses qrun on PATH.
 set -u
-USAGE='bwait start NAME [--dir DIR] -- command [arg…]
+USAGE='bwait --qrun ID [--after N] [--max SEC]
+bwait start NAME [--dir DIR] -- command [arg…]
 bwait [NAME…] [--pid PID]… [--file PATH]… [--log FILE] [--until RE] [--fail RE]
       [--code-file FILE] [--any] [--new] [--max SEC] [--beat SEC] [--tail N] [--grep RE] [--width N]
 
+--qrun  wait for an alert or completion of qrun --watch ID in another live call.
+        Share QRUN_DIR between calls. The command keeps running on alert (exit 76).
+        Resume with --after N using the event number printed by bwait.
+        Only --after and --max may follow ID. Default 280 s, 0 checks once, max 604800.
+        Exit 4 means no state or stale heartbeat. Inspect the original call.
 start   runs the command detached from the call (setsid nohup), writes $BWAIT_DIR/NAME.{log,pid,code}
         and exits at once. A single string argument runs via bash -o pipefail -c.
         In the Claude Code sandbox the job lives only until the Bash call ends: wait in the same call.
@@ -17,7 +23,7 @@ NAME    wait for a job from start to finish (file NAME.code); its log is used fo
 --new   match --until/--fail only against lines appended after bwait started
         (a log with earlier runs, or with an error already seen and handled).
 --any   one satisfied condition is enough (default: all are required).
---max   how long to wait per call, default 280 s. Claude Code: 540 in the foreground
+--max   outside --qrun, how long to wait per call, default 280 s. Claude Code: 540 in the foreground
         (Bash timeout 600000), 1800 in the background. Codex: 3600 in an exec_command
         session, then wait via write_stdin with yield 300000. 0 = no limit (may wait forever).
 --beat  print a "running…" line every SEC (at most once per 60 s); default off.
@@ -31,6 +37,13 @@ the same command again; 2 = bad arguments. The first output line is always "bwai
 Job directory: $BWAIT_DIR, default ${TMPDIR:-/tmp}/bwait.'
 
 die() { echo "bwait: $*" >&2; exit 2; }
+# Keep all state access and argument validation in the same binary as the writer.
+if [ "${1:-}" = --qrun ]; then
+  shift
+  command -v qrun >/dev/null || die "--qrun requires qrun on PATH"
+  exec qrun --wait "$@"
+fi
+
 # Process starttime from /proc/PID/stat; a zombie counts as finished.
 start_of() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s
   case $1 in Z|X) return 1 ;; esac; echo "${20}"; }

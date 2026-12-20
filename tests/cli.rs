@@ -8,6 +8,99 @@ use std::process::{Command, Stdio};
 const BIN: &str = env!("CARGO_BIN_EXE_agent-offload");
 
 #[test]
+fn duration_history_is_per_tag_and_excludes_failed_or_unmonitored_commands() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("qt-cli-history-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = |tag: &str, args: &[&str]| {
+        Command::new(BIN).args(["run", "--tag", tag, "--no-digest"]).args(args)
+            .env("QRUN_DIR", dir.join("jobs")).current_dir(&dir).output().unwrap().status.code()
+    };
+    let path = dir.join("jobs/first/.qrun-durations.json");
+    assert_eq!(run("first", &["--", "true"]), Some(0));
+    let sample = fs::read(&path).unwrap();
+    assert_eq!(run("first", &["--", "exit 17"]), Some(17));
+    assert_eq!(run("first", &["--no-watch", "--", "true"]), Some(0));
+    assert_eq!(run("second", &["--", "true"]), Some(0));
+    assert_eq!(fs::read(&path).unwrap(), sample);
+    assert_eq!(run("first", &["--watch", "named", "--", "true"]), Some(0));
+    let durations: Vec<u64> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(durations.len(), 2);
+    assert!(durations.iter().all(|&s| s > 0));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bounded_error_counts_are_explicit_and_evicted_previous_log_still_compares() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("qt-cli-bounds-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = |budget: &str, command: &str| {
+        Command::new(BIN).current_dir(&dir).args(["run", "--no-digest", "--tag", "one", "--", command])
+            .env("QRUN_DIR", dir.join("jobs")).env("QRUN_MAX_LOG_BYTES", budget).output().unwrap()
+    };
+    let bad = run("1.5", "touch not-run");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!dir.join("not-run").exists());
+    let many: String = (0..5000).map(|i| format!("Error {}\n", char::from_u32(0x4e00 + i).unwrap())).collect();
+    fs::write(dir.join("source"), many).unwrap();
+    let first = run("0", "cat source");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("at least 4097"), "{first:?}");
+    let second = run("12", "echo 'Error kept'");
+    let output = String::from_utf8_lossy(&second.stdout);
+    assert!(output.contains("comparison skipped") && !output.contains("vs previous log"), "{output}");
+    let last = run("12", "echo 'Error kept'; exit 17");
+    let text = String::from_utf8_lossy(&last.stdout);
+    assert_eq!(last.status.code(), Some(17));
+    assert!(text.contains("vs previous log (normalized, last 16 MiB): 0") && !text.contains("previous run:"), "{text}");
+    assert_eq!(fs::read_to_string(dir.join("jobs/one/last.log")).unwrap(), "Error kept\n");
+    assert!(fs::symlink_metadata(dir.join("jobs/one/prev.log")).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn watcher_wakes_a_separate_waiter_without_stopping_the_command() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("qt-cli-watch-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = || {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("run").current_dir(&dir).env("QRUN_DIR", dir.join("runs"))
+            .env("QWEN_URL", "invalid").env("QRUN_WATCH_AFTER", "1")
+            .env("QRUN_WATCH_INTERVAL", "1").env("QRUN_WATCH_LIMIT", "2");
+        cmd
+    };
+    // The command stays blocked until we release it. Bound its lifetime even
+    // if the observer fails. The fallback has to work without a model server.
+    let mut child = run()
+        .args(["--watch", "slow", "--timeout", "15", "--",
+            "echo started; while [ ! -f release ]; do sleep 0.1; done; exit 17"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let alert = run().args(["--wait", "slow", "--max", "9"]).output().unwrap();
+    let poll = run().args(["--wait", "slow", "--after", "1", "--max", "0"]).output().unwrap();
+    let running = child.try_wait().unwrap().is_none();
+    fs::write(dir.join("release"), "").unwrap();
+    let done = run().args(["--wait", "slow", "--after", "1", "--max", "5"]).output().unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(alert.status.code(), Some(76), "{alert:?} {result:?}");
+    assert!(String::from_utf8_lossy(&alert.stdout).contains("ATTENTION slow · event 1"), "{alert:?}");
+    assert_eq!(poll.status.code(), Some(75), "{poll:?}");
+    assert!(running);
+    assert_eq!(result.status.code(), Some(17), "{result:?}");
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    assert!(String::from_utf8_lossy(&done.stdout).contains("DONE slow · exit 17"), "{done:?}");
+
+    let ok = run().args(["--watch", "fast", "--", "true"]).output().unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let done = run().args(["--wait", "fast", "--max", "0"]).output().unwrap();
+    assert!(done.status.success() && String::from_utf8_lossy(&done.stdout).contains("DONE fast · exit 0"), "{done:?}");
+    let duplicate = run().args(["--watch", "fast", "--", "touch should-not-run"]).output().unwrap();
+    assert!(!duplicate.status.success() && !dir.join("should-not-run").exists(), "{duplicate:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn digest_discovers_documents_from_the_question_and_respects_the_project_boundary() {
     use std::fs;
 

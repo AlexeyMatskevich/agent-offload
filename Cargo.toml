@@ -15,7 +15,7 @@ serde_json = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 cap-std = "3"
 cap-fs-ext = "3"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "param", "fs"] }
 
 [profile.release]
 opt-level = 3

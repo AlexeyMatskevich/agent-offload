@@ -42,11 +42,20 @@ static MASKS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 
 /// Mask for comparing lines across runs: numbers, times, hashes, temp paths.
 pub fn mask_volatile(line: &str) -> String {
-    let mut s = line.to_string();
+    let mut s = std::borrow::Cow::Borrowed(line);
     for (re, to) in MASKS.iter() {
-        s = re.replace_all(&s, *to).into_owned();
+        if let std::borrow::Cow::Owned(next) = re.replace_all(&s, *to) {
+            s = std::borrow::Cow::Owned(next);
+        }
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 pub struct ErrLine {
@@ -54,12 +63,42 @@ pub struct ErrLine {
     pub text: String,
 }
 
-/// Error lines of the current log that were not in the baseline (by mask). Lines
-/// are fed one at a time: the log is never held in memory whole.
+// Bound both the table size and the retained text of each log. Keep actual
+// normalized strings so a hash collision cannot hide a distinct failure.
+const MAX_SIGNATURES: usize = 4096;
+const SIGNATURE_BYTES: usize = 512 << 10;
+
+#[derive(Default)]
+struct Signatures {
+    rows: std::collections::HashSet<Box<str>>,
+    bytes: usize,
+}
+
+impl Signatures {
+    /// Ok(true) for a new row, Ok(false) for a duplicate. Only a distinct
+    /// row can overflow. Always allow the first few examples: a 64 KiB
+    /// input row may expand during normalization or UTF-8 replacement.
+    fn insert(&mut self, row: String, examples: usize) -> Result<bool, ()> {
+        let bytes = self.bytes + row.len();
+        if self.rows.len() >= MAX_SIGNATURES || (bytes > SIGNATURE_BYTES && self.rows.len() >= examples) {
+            return if self.rows.contains(row.as_str()) { Ok(false) } else { Err(()) };
+        }
+        if self.rows.insert(row.into_boxed_str()) {
+            self.bytes = bytes;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Distinct current errors, excluding previous ones when the baseline fits.
 #[derive(Default)]
 pub struct NewErrors {
-    base: std::collections::HashSet<String>,
-    seen: std::collections::HashSet<String>,
+    base: Signatures,
+    seen: Signatures,
+    pub base_incomplete: bool,
+    pub incomplete: bool,
     pub total: usize,
     pub items: Vec<ErrLine>,
     limit: usize,
@@ -72,19 +111,28 @@ impl NewErrors {
 
     /// A line of the baseline (previous) log.
     pub fn add_base(&mut self, l: &str) {
-        if ERRORISH.is_match(l) {
-            self.base.insert(mask_volatile(l));
+        if !self.base_incomplete && ERRORISH.is_match(l) && self.base.insert(mask_volatile(l), 0).is_err() {
+            // A partial comparison would mislabel old errors as new.
+            self.base = Signatures::default();
+            self.base_incomplete = true;
         }
     }
 
     /// Line number `n` (1-based) of the current log.
     pub fn push(&mut self, n: usize, l: &str) {
-        if !ERRORISH.is_match(l) {
+        if self.incomplete || !ERRORISH.is_match(l) {
             return;
         }
         let m = mask_volatile(l);
-        if self.base.contains(&m) || !self.seen.insert(m) {
+        if self.base.rows.contains(m.as_str()) {
             return;
+        }
+        match self.seen.insert(m, self.limit) {
+            Ok(false) => return,
+            Ok(true) => {}
+            // This row is distinct. Include it in the lower bound, then stop
+            // normalizing later errors. The log scanner keeps counting lines.
+            Err(()) => self.incomplete = true,
         }
         self.total += 1;
         if self.items.len() < self.limit {
@@ -147,6 +195,46 @@ pub fn say(s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_at_capacity_and_lower_bound_on_first_untracked_signature() {
+        let mut ne = NewErrors::new(8);
+        for i in 0..MAX_SIGNATURES {
+            // Digits and hex strings are normalized. Use distinct letters.
+            ne.push(i + 1, &format!("Error: {}", char::from_u32(0x4e00 + i as u32).unwrap()));
+        }
+        ne.push(MAX_SIGNATURES + 1, "Error: 一");
+        assert!(!ne.incomplete);
+        assert_eq!(ne.total, MAX_SIGNATURES);
+        ne.push(MAX_SIGNATURES + 2, "Error: overflow");
+        ne.push(MAX_SIGNATURES + 3, "Error: later");
+        assert!(ne.incomplete);
+        assert_eq!(ne.total, MAX_SIGNATURES + 1);
+        assert_eq!(ne.items.len(), 8);
+        assert_eq!(ne.items[7].line, 8);
+    }
+
+    #[test]
+    fn oversized_baseline_disables_comparison_and_keeps_current_examples() {
+        let mut ne = NewErrors::new(8);
+        let row = |c: char| format!("Error: {c}{}", "x".repeat((64 << 10) - 8));
+        for c in 'a'..='j' {
+            ne.add_base(&row(c));
+        }
+        assert!(ne.base_incomplete);
+        assert!(ne.base.rows.is_empty());
+        for (i, c) in ('a'..='h').enumerate() {
+            ne.push(i + 1, &row(c));
+        }
+        ne.push(9, &row('a'));
+        assert_eq!(ne.items.len(), 8);
+        assert!(!ne.incomplete);
+        ne.push(10, "Error: another");
+        assert!(ne.incomplete);
+        assert_eq!(ne.total, 9);
+        assert_eq!(ne.seen.bytes, SIGNATURE_BYTES);
+    }
+
     #[test]
     fn basics() {
         assert_eq!(strip_ansi("\x1b[31mred\x1b[0m ok"), "red ok");
