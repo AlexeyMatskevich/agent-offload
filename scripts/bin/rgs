@@ -93,7 +93,8 @@ rg.on('close', code => {
   if (code === 1 && !all) { console.log('rgs: no matches'); process.exit(1); }
   if (code !== 0 && code !== 1 && !all) { console.log(`rgs: rg exited with code ${code}, see the message above`); process.exit(code ?? 2); }
   let s = `rgs: matches ${all}, files ${files.size}`;
-  if (hidden) s += `; not shown ${hidden} (in ${hiddenFiles} files): narrow the pattern or path; per-file counts: rg -c with the same flags; all matches in one file: rgs --per-file N FILE`;
+  if (hidden) s += `; not shown ${hidden} (in ${hiddenFiles} files): narrow the pattern or path; count with rg --count-matches and the same flags; use rgs --per-file N --max N PATTERN FILE`;
   console.log(s);
-  process.exit(code === 1 ? 0 : code ?? 2);
+  // Allow pending writes to drain when stdout is a pipe.
+  process.exitCode = code === 1 ? 0 : code ?? 2;
 });

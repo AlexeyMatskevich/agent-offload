@@ -27,6 +27,9 @@ o=$("$R" '(' "$D/x.md" 2>/dev/null); c=$?
 ok "broken pattern: exit 2" '[[ $c -eq 2 ]]'
 mkdir -p "$D/с пробелом"; printf 'тут пуст\n' > "$D/с пробелом/a b.md"
 ok "spaces and Cyrillic in path" '[[ $("$R" пуст "$D/с пробелом" | head -1) == "$D/с пробелом/a b.md" ]]'
+node -e 'process.stdout.write(("needle " + "x".repeat(80) + "\n").repeat(3000))' > "$D/pipe.md"
+o=$("$R" --max 3000 --per-file 3000 needle "$D/pipe.md" | { sleep 0.2; cat; })
+ok "large piped output keeps every row and the summary" '[[ $(grep -c "^[0-9]*: needle" <<<"$o") -eq 3000 && $(tail -1 <<<"$o") == "rgs: matches 3000, files 1" ]]'
 for i in 1 2 3 4 5; do node -e 'process.stdout.write("абв пуст ".repeat(300000))' > "$D/big$i.md"; done
 o=$( { "$R" --max 100 --per-file 100 пуст "$D" | head -1 >/dev/null; } 2>&1)
 ok "broken pipe (| head) without a stack trace" '[[ -z $o ]]'
