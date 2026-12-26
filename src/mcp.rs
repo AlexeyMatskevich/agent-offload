@@ -7,13 +7,13 @@
 //! - leaves tests and builds to the agent, which runs them via qrun in its own sandbox
 //!   and passes the log path here for follow-up questions.
 
-use crate::client::{self, Error};
+use crate::client;
 use crate::digest::{FileRef, digest};
 use crate::locate::{MAX_STEPS, locate};
 use crate::paths::{Kind, ROOTS, check_path, roots_note};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -91,8 +91,7 @@ fn tools() -> Value {
        "inputSchema": {"type": "object", "properties": {
          "question": {"type": "string", "description": "What to find; the more specific the better (names, synonyms, what counts as a hit)."},
          "root": {"type": "string", "description": "Absolute path to the search root (usually the repository root)."},
-         "paths": {"type": "array", "items": {"type": "string"}, "description": "Subdirectories of root to search first; a hint, not a restriction."},
-         "max_steps": {"type": "integer", "minimum": 2, "maximum": MAX_STEPS, "default": MAX_STEPS, "description": "Optional turn ceiling including the final answer. Finish as soon as evidence is sufficient."}
+         "paths": {"type": "array", "items": {"type": "string"}, "description": "Subdirectories of root to search first; a hint, not a restriction."}
        }, "required": ["question", "root"], "additionalProperties": false},
        "annotations": ro, "_meta": meta},
       {"name": "qwen_status",
@@ -105,6 +104,32 @@ fn tools() -> Value {
 
 fn text_result(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+/// Splits the requested paths into files to read and the reasons the others are left out.
+fn readable(paths: &[String], check: impl Fn(&str) -> Result<PathBuf, String>) -> (Vec<FileRef>, Vec<String>) {
+    let (mut files, mut skipped) = (Vec::new(), Vec::new());
+    for p in paths {
+        let checked = if Path::new(p).is_absolute() { check(p) } else { Err(format!("path must be absolute: {p}")) };
+        match checked {
+            Ok(real) => files.push(FileRef { display: real.file_name().unwrap().to_string_lossy().into_owned(), real }),
+            Err(e) => skipped.push(e),
+        }
+    }
+    (files, skipped)
+}
+
+fn load_state(health: &Value) -> String {
+    if health["loading"] == true {
+        return "loading now".into();
+    }
+    if health["loaded"] == false {
+        return "not loaded: the next qwen_digest or qwen_locate call loads it if memory allows".into();
+    }
+    match health["max_context"].as_u64() {
+        Some(n) if n > 0 => format!("loaded, context {n}"),
+        _ => "context unknown".into(),
+    }
 }
 
 fn call_tool(name: &str, a: &Value) -> Option<Value> {
@@ -127,12 +152,11 @@ fn call_tool(name: &str, a: &Value) -> Option<Value> {
             Some(match client::health() {
                 Ok(h) => text_result(
                     format!(
-                        "Model server {}: {}, model {}, loaded: {}, context {}.\n{roots}",
+                        "Model server {}: {}, model {}, {}.\n{roots}",
                         client::base_url(),
                         h["status"].as_str().unwrap_or("?"),
                         h["model"].as_str().map(String::from).unwrap_or_else(client::model),
-                        h["loaded"],
-                        h["max_context"],
+                        load_state(&h),
                     ),
                     false,
                 ),
@@ -165,16 +189,11 @@ fn call_tool(name: &str, a: &Value) -> Option<Value> {
                 });
             }
             if paths.is_empty() || a.get("glob").is_some() { return err("provide nonempty paths without glob, or use root".into()); }
-            let mut files = Vec::new();
-            for p in &paths {
-                if !Path::new(p).is_absolute() {
-                    return err(format!("path must be absolute: {p}"));
-                }
-                match check_path(p, Path::new("/"), Kind::File) {
-                    Ok(real) => files.push(FileRef { display: real.file_name().unwrap().to_string_lossy().into_owned(), real }),
-                    Err(e) => return err(e),
-                }
-            }
+            let (mut files, skipped) = readable(&paths, |p| check_path(p, Path::new("/"), Kind::File));
+            if files.is_empty() { return err(skipped.join("\n")); }
+            let note = if skipped.is_empty() { String::new() } else {
+                format!("Partial coverage: {} of {} paths not read.\n{}\n\n", skipped.len(), paths.len(), skipped.join("\n"))
+            };
             // Identical names are told apart by full path: a short name is ambiguous.
             let names: Vec<String> = files.iter().map(|f| f.display.clone()).collect();
             for f in files.iter_mut() {
@@ -185,8 +204,8 @@ fn call_tool(name: &str, a: &Value) -> Option<Value> {
             let mut seen = std::collections::HashSet::new();
             files.retain(|file| seen.insert(file.real.clone()));
             Some(match digest(q, &files, max_lines, pattern.as_ref()) {
-                Ok(o) => text_result(o.text, o.stats.incomplete() && o.stats.ok == 0),
-                Err(e) => text_result(e.to_string(), true),
+                Ok(o) => text_result(note + &o.text, o.stats.incomplete() && o.stats.ok == 0),
+                Err(e) => text_result(format!("{note}{e}"), true),
             })
         }
         "qwen_locate" => {
@@ -198,16 +217,8 @@ fn call_tool(name: &str, a: &Value) -> Option<Value> {
             if !Path::new(root).is_absolute() {
                 return err("root must be an absolute path".into());
             }
-            let steps = match a.get("max_steps") {
-                None => MAX_STEPS,
-                Some(v) => match v.as_u64() {
-                    Some(n) if (2..=MAX_STEPS as u64).contains(&n) => n as usize,
-                    _ => return err(format!("max_steps must be an integer from 2 to {MAX_STEPS}")),
-                },
-            };
-            Some(match locate(q, root, &strs("paths"), steps) {
+            Some(match locate(q, root, &strs("paths"), MAX_STEPS) {
                 Ok(o) => text_result(o.text, o.stats.incomplete() && o.stats.ok == 0),
-                Err(Error::Down(w)) => text_result(Error::Down(w).to_string(), true),
                 Err(e) => text_result(e.to_string(), true),
             })
         }
@@ -352,16 +363,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn locate_turn_ceiling_matches_runtime() {
+    fn locate_offers_no_turn_limit() {
         let tools = tools();
         let tool = tools.as_array().unwrap().iter().find(|v| v["name"] == "qwen_locate").unwrap();
-        let steps = &tool["inputSchema"]["properties"]["max_steps"];
-        assert_eq!(steps["maximum"], 200);
-        assert_eq!(steps["default"], 200);
-        for n in [json!(1), json!(201), json!("20")] {
-            let err = call_tool("qwen_locate", &json!({"root":"/","question":"q","max_steps":n})).unwrap();
-            assert!(err["content"][0]["text"].as_str().unwrap().contains("max_steps"));
-        }
+        let mut names: Vec<_> = tool["inputSchema"]["properties"].as_object().unwrap().keys().collect();
+        names.sort();
+        assert_eq!(names, ["paths", "question", "root"]);
+    }
+
+    #[test]
+    fn unreadable_path_does_not_drop_the_others() {
+        let paths = ["/logs/a.log", "/secret/b.log", "c.log"].map(String::from);
+        let (files, skipped) = readable(&paths, |p| {
+            if p.starts_with("/secret") { Err(format!("read denied: {p}")) } else { Ok(p.into()) }
+        });
+        assert_eq!(files.iter().map(|f| f.display.as_str()).collect::<Vec<_>>(), ["a.log"]);
+        assert_eq!(skipped, ["read denied: /secret/b.log", "path must be absolute: c.log"]);
+    }
+
+    #[test]
+    fn status_tells_an_unloaded_model_from_a_loaded_one() {
+        assert_eq!(load_state(&json!({"loaded":true,"loading":false,"max_context":131072})), "loaded, context 131072");
+        assert!(load_state(&json!({"loaded":false,"loading":false,"max_context":0})).starts_with("not loaded"));
+        assert_eq!(load_state(&json!({"loaded":false,"loading":true,"max_context":0})), "loading now");
+        assert_eq!(load_state(&json!({"status":"ok"})), "context unknown");
     }
 
     #[test]

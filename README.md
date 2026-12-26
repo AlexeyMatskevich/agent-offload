@@ -63,8 +63,10 @@ comparison and lists errors from the current run.
 Run tests, builds and browser checks with `qrun -- <command>`. By default,
 successful runs end with the local report. On a nonzero exit, Qwen also
 analyzes the saved log and returns cited excerpts. If analysis fails, the
-diagnostics, log and original exit status remain available. Only open the
-log or ask `qwen_digest` if the summary leaves a specific question open.
+diagnostics, log and original exit status remain available. If the sandbox
+blocks the model server, as Codex's does, `qrun` prints the `qwen_digest`
+call that reads the same log from outside the sandbox. Only open the log or
+ask `qwen_digest` if the summary leaves a specific question open.
 The model sees a stable per-tag log label so identical input can reuse the
 server's prompt cache. Citations still identify the actual timestamped log.
 When the backend reports cache usage for each request, the digest shows
@@ -312,8 +314,9 @@ an agent can ask `qwen_digest` with just these arguments.
 - `qwen_digest` takes exactly one of `root` or a nonempty `paths` array.
   Optional arguments are `glob` (discovery only), `prefilter` (regex) and
   `max_lines` (3–60 excerpts, default 20).
-- `qwen_locate` accepts optional `paths` (subdirectories to try first) and
-  `max_steps` (2–200, default 200, including the final answer).
+- With `paths`, files that cannot be read are skipped. The answer covers the
+  rest and starts with the list of skipped files and the reasons.
+- `qwen_locate` accepts optional `paths` (subdirectories to try first).
 
 The tools are annotated `readOnlyHint: true` and carry
 `_meta["anthropic/alwaysLoad"]`; the server's `instructions` tell the agent

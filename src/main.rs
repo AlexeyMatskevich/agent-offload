@@ -37,7 +37,7 @@ Exit code: 3 - partial result or invalid selections, 69 - model server unavailab
 
 fn exit_for(e: &client::Error) -> i32 {
     match e {
-        client::Error::Down(_) => 69,
+        client::Error::Down(_) | client::Error::NotReady(_) | client::Error::Blocked(_) => 69,
         client::Error::Other(_) => 1,
     }
 }

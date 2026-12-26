@@ -84,8 +84,12 @@ const CANCEL_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub enum Error {
-    /// The server is not running or unreachable: worth saying how to start it.
+    /// Nothing answers at the address: worth saying how to start it.
     Down(String),
+    /// The server answers but has no model for the request: short of memory, paused or crashed.
+    NotReady(String),
+    /// The caller's sandbox forbids the connection, which says nothing about the server.
+    Blocked(String),
     Other(String),
 }
 impl std::fmt::Display for Error {
@@ -96,6 +100,15 @@ impl std::fmt::Display for Error {
                 "Local model server is not reachable at {} ({why}). Ask the user to start it{} - agents: do not start it yourself.",
                 base_url(),
                 start_hint()
+            ),
+            Error::NotReady(why) => write!(
+                f,
+                "The local model server is running, but the model is not available: {why}. Continue without it and tell the user. Do not start, wake or restart the server yourself."
+            ),
+            Error::Blocked(why) => write!(
+                f,
+                "The sandbox blocks the connection to the local model server at {} ({why}). Use the MCP tool qwen_digest or qwen_locate: it runs outside the sandbox.",
+                base_url()
             ),
             Error::Other(s) => f.write_str(s),
         }
@@ -264,6 +277,15 @@ fn local_proxy(raw: Option<String>) -> Result<Option<Url>, String> {
     if local { Ok(Some(p)) } else { Err(p.host) }
 }
 
+/// A model server explains a 503 in JSON. Anything else comes from a proxy in between.
+fn unavailable(status: u16, body: &str) -> Error {
+    let reason = serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_owned));
+    match reason {
+        Some(m) => Error::NotReady(crate::util::clip(m.trim_end_matches('.'), 300)),
+        None => Error::Down(format!("HTTP {status}: {}", crate::util::clip(body, 200))),
+    }
+}
+
 fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, String)]) -> Result<Value, Error> {
     let base = base_url();
     let u = parse_url(&base).ok_or_else(|| Error::Other(format!("QWEN_URL is not http://: {base}")))?;
@@ -291,8 +313,8 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                         Err(e2) => return Err(Error::Down(format!("{e}; via proxy: {e2}"))),
                     };
                     if r.status == 403 || r.status == 407 {
-                        return Err(Error::Down(format!(
-                            "the sandbox proxy refused the connection (HTTP {}); in Claude Code allow {hostport} for sandboxed commands or call the qwen MCP tool instead",
+                        return Err(Error::Blocked(format!(
+                            "the sandbox proxy answered HTTP {}; Claude Code can allow {hostport} for sandboxed commands",
                             r.status
                         )));
                     }
@@ -308,12 +330,13 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                         timeout().as_secs()
                     )));
                 }
+                _ if e.kind() == ErrorKind::PermissionDenied => return Err(Error::Blocked(e.to_string())),
                 _ => return Err(Error::Down(e.to_string())),
             }
         }
     };
     if resp.status == 502 || resp.status == 503 {
-        return Err(Error::Down(format!("HTTP {}: {}", resp.status, crate::util::clip(&resp.body, 200))));
+        return Err(unavailable(resp.status, &resp.body));
     }
     if !(200..300).contains(&resp.status) {
         return Err(Error::Other(format!("model server HTTP {}: {}", resp.status, crate::util::clip(&resp.body, 500))));
@@ -431,6 +454,15 @@ mod tests {
 
     /// Retry only through a proxy on this machine: otherwise, with the
     /// model server down, file text and the proxy password would leave the machine.
+    #[test]
+    fn refusal_from_the_model_server_is_not_reported_as_an_unreachable_server() {
+        let e = unavailable(503, r#"{"error":{"type":"server_error","message":"RAM is short (now 25 GiB)."}}"#);
+        assert!(matches!(&e, Error::NotReady(m) if m == "RAM is short (now 25 GiB)"), "{e:?}");
+        assert!(!e.to_string().contains("Ask the user to start it"), "{e}");
+        assert!(matches!(unavailable(502, "<html>Bad Gateway</html>"), Error::Down(_)));
+        assert!(matches!(unavailable(503, ""), Error::Down(_)));
+    }
+
     #[test]
     fn proxy_fallback_only_to_loopback() {
         for p in ["http://127.0.0.1:3128", "http://u:p@localhost:8888", "http://127.1.2.3:1", "http://[::1]:3128/"] {

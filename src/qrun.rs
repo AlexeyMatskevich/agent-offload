@@ -495,8 +495,12 @@ pub fn main(argv: Vec<String>) -> i32 {
         let diagnostics: Vec<_> = result.details.iter().chain(&result.summary).chain(&result.errors.items).map(|row| row.line).collect();
         match digest_run(q, file, &tag, &diagnostics) {
             Ok(o) => say(&format!("\n{}", o.text)),
-            Err(Error::Down(why)) => {
-                say(&format!("\nQwen digest skipped: {}", Error::Down(why)));
+            Err(Error::Blocked(_)) => say(&format!(
+                "\nQwen digest: this sandbox blocks the model server. For a digest call MCP qwen_digest with paths=[\"{}\"] and your question.",
+                log_path.display()
+            )),
+            Err(e @ (Error::Down(_) | Error::NotReady(_))) => {
+                say(&format!("\nQwen digest skipped: {e}"));
                 say(&format!("digest later: MCP qwen_digest with paths=[\"{}\"] or qdigest \"question\" {}", log_path.display(), log_path.display()));
             }
             Err(e) => say(&format!("\nQwen digest failed: {e}")),

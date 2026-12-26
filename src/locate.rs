@@ -542,8 +542,7 @@ pub fn locate(question: &str, root: &str, paths: &[String], max_steps: usize) ->
     let root = check_path(root, Path::new("/"), Kind::Dir).map_err(Error::Other)?;
     let session = format!("qlocate-{}", run_id());
     let budget = search_budget(std::env::var("QWEN_CALL_BUDGET_MS").ok().as_deref());
-    let capacity = client::health().ok().and_then(|h| h["max_context"].as_u64())
-        .and_then(|n| usize::try_from(n).ok()).unwrap_or(CONTEXT + OUTPUT_TOKENS as usize);
+    let capacity = capacity(client::health().ok().as_ref());
     let window = Window {
         left: CONTEXT.min(capacity.saturating_sub(OUTPUT_TOKENS as usize)),
         tokenize: client::token_count,
@@ -552,6 +551,12 @@ pub fn locate(question: &str, root: &str, paths: &[String], max_steps: usize) ->
     locate_with(question, &root, paths, max_steps, budget, window, |messages, tools| {
         client::chat(messages, tools, OUTPUT_TOKENS, &session, &effort)
     })
+}
+
+/// A server that has not loaded its model yet reports a context of 0: treat it as unknown.
+fn capacity(health: Option<&Value>) -> usize {
+    health.and_then(|h| h["max_context"].as_u64()).filter(|&n| n > 0)
+        .and_then(|n| usize::try_from(n).ok()).unwrap_or(CONTEXT + OUTPUT_TOKENS as usize)
 }
 
 fn locate_with(
@@ -762,6 +767,14 @@ fn locate_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unloaded_model_does_not_leave_the_search_without_context() {
+        let full = CONTEXT + OUTPUT_TOKENS as usize;
+        assert_eq!(capacity(Some(&json!({"loaded":false,"max_context":0}))), full);
+        assert_eq!(capacity(None), full);
+        assert_eq!(capacity(Some(&json!({"max_context":32768}))), 32768);
+    }
 
     fn exec_tool(name: &str, args: &Value, root: &Path) -> String {
         super::exec_tool(&mut Search::default(), name, args, root)
