@@ -131,7 +131,7 @@ impl<'a> Focus<'a> {
             if line > last + 1 {
                 self.source.push_str("...\n");
             }
-            let _ = writeln!(self.source, "{id}| L{line} {}", input.evidence.text(id));
+            let _ = writeln!(self.source, "{id}| {}", input.evidence.text(id));
             self.remaining =
                 self.remaining.checked_sub(self.source[offset..].chars().count()).ok_or("context exceeds one chunk")?;
             offset = self.source.len();
@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(f.allowed.len(), 4);
         let (rows, scope) = f
             .select(5, |s| {
-                assert_eq!(s.matches("L37 ").count(), 2);
+                assert!(s.contains("\n4| я") && s.contains("\n5| "), "{s}");
                 assert!(!s.contains("unrelated"));
                 Ok((r#"[{"id":5,"role":"end"}]"#.into(), false))
             })
@@ -254,7 +254,7 @@ mod tests {
             f.add(&input, 1, DOC, 51);
             let (rows, _) = f
                 .select(10, |s| {
-                    assert!(s.contains("4| L7 rule") && s.contains("9| L57 rule"));
+                    assert!(s.contains("4| rule") && s.contains("9| rule"));
                     Ok((answer.into(), truncated))
                 })
                 .unwrap();

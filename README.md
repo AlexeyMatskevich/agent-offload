@@ -161,7 +161,7 @@ clipped, sanitized log lines. It can compare these with two previous
 observations, each retaining statistics and at most two log lines. The first
 request uses samples from startup and midway through the initial interval
 when available. Each background
-`WAKE` or `WAIT` decision has a 5 s timeout. New output cannot cancel a
+`WAKE` or `WAIT` decision has a 20 s timeout. New output cannot cancel a
 `WAKE`. Repeated `WAKE` decisions are coalesced until a `WAIT`.
 
 If Qwen is unavailable, disabled or times out, local checks alert after

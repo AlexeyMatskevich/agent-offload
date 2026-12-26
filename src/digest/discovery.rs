@@ -426,7 +426,7 @@ fn passages(
             last = idx + 1;
             input.add_span(&path, row, idx + 1, 60_000);
             for id in input.chunks.last().unwrap().ids.clone() {
-                let _ = writeln!(source, "{id}| L{last} {}", input.evidence.text(id));
+                let _ = writeln!(source, "{id}| {}", input.evidence.text(id));
             }
         }
     }

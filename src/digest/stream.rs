@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_rows_stay_labeled_when_one_displaces_another_from_the_tail() {
+    fn sparse_rows_keep_their_lines_when_one_displaces_another_from_the_tail() {
         let text =
             format!("begin\n{}FAIL one\n{}Expected: exact\n{}", "x\n".repeat(12), "f\n".repeat(10), "z".repeat(375));
         let mut source = collect(&mut text.as_bytes(), 500, &[14, 25]).unwrap();
@@ -307,7 +307,10 @@ mod tests {
         let sparse: Vec<_> = input.chunks.iter().filter(|c| c.sparse).collect();
         assert_eq!(sparse.len(), 1);
         let prompt = input.prompt(sparse[0]);
-        assert!(prompt.contains("[L14] FAIL one") && prompt.contains("[L25] Expected: exact"), "{prompt}");
+        for (line, row) in [(14, "FAIL one"), (25, "Expected: exact")] {
+            let id = sparse[0].ids.clone().find(|&id| input.evidence.line(id) == line).unwrap();
+            assert!(prompt.contains(&format!("\n{id}| {row}\n")), "{prompt}");
+        }
     }
 
     #[test]
