@@ -3,6 +3,7 @@
 
 mod client;
 mod digest;
+mod links;
 mod locate;
 mod mcp;
 mod names;
@@ -31,8 +32,8 @@ Exit code: 3 - partial result or invalid selections, 69 - model server unavailab
 
 const TRACE_USAGE: &str = "{trace} [--root DIR] [--steps N] \"what to find\" [subdirs...]
 
-Search read-only inside the root (default current directory). Return up to
-15 source excerpts with model interpretations. --steps sets the turn ceiling
+Search read-only inside the root (default current directory). Return the
+source excerpts with model interpretations. --steps sets the turn ceiling
 (2-200, default 200, including the final answer). Duplicate calls are skipped.
 Tool results share a working context of up to 110000 tokens.
 Exit code: 3 - partial result or invalid selections, 69 - model server unavailable.";

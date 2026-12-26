@@ -89,7 +89,7 @@ fn tools() -> Value {
        "annotations": ro, "_meta": meta},
       {"name": names().trace_tool,
        "title": "Trace code: multi-step search",
-       "description": "Give just the project root and question to trace code, handlers, callers or settings. Finds files and symbols automatically. Returns up to 15 verified source excerpts and any limits.",
+       "description": "Give just the project root and question to trace code, handlers, callers or settings. Finds files and symbols automatically. Returns verified source excerpts and any limits. Ask how something gets from A to B for the steps in order: [← N: name] is a name the step shares with step N, a hint rather than proof. Read the lines yourself where the answer depends on a link or no name is found.",
        "inputSchema": {"type": "object", "properties": {
          "question": {"type": "string", "description": "What to find; the more specific the better (names, synonyms, what counts as a hit)."},
          "root": {"type": "string", "description": "Absolute path to the search root (usually the repository root)."},

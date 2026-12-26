@@ -254,8 +254,8 @@ Ask about a behavior, handler or caller in the current project. The model
 chooses files and symbols to investigate. You can set `--root DIR` to start
 elsewhere or suggest subdirectories to try first. The read-only tools are
 `search` (ripgrep), `read` (numbered line ranges) and `list` (file names).
-The model can select up to 15 excerpts from `read` results. It can finish
-as soon as it finds sufficient evidence. `--steps` sets a safety ceiling
+The model selects the excerpts the answer needs from `read` results, 60 at
+most. It can finish as soon as it finds sufficient evidence. `--steps` sets a safety ceiling
 of 2–200 model turns (default 200), including the final answer. A turn
 can contain several tool calls. New queries may continue after empty
 results. Duplicate calls are skipped. Two consecutive batches consisting
@@ -263,8 +263,8 @@ entirely of duplicates trigger a final answer. A tool call printed as
 text gets one correction attempt when budget permits.
 
 The working prompt budget is 110,000 tokens. For smaller models reporting
-`max_context` through `/health`, the budget shrinks to leave 2,048 tokens
-for generation. Each turn uses the server's latest prompt count, including
+`max_context` through `/health`, the budget shrinks to leave room
+for generation: a quarter of the context, at most 6,144 tokens. Each turn uses the server's latest prompt count, including
 cached tokens. All tool results in a batch share the remaining space.
 Large results use `/tokenize` when available, with a conservative UTF-8
 byte estimate as fallback. The report separates peak prompt size from
@@ -272,15 +272,40 @@ cumulative input across requests.
 
 Search returns full matching lines when they fit. On overflow it gives
 the model an index of file names and matching line numbers to narrow the
-search. The index can itself be partial. Reads default to 120 lines and
+search. The index can itself be partial. A file up to 1 MiB is read once
+per search, so an ID keeps its text when the file changes. Reads default to 120 lines and
 accept larger explicit ranges. Only visible text receives evidence IDs.
 Local safety limits still apply (4 MiB of raw ripgrep output, 30 seconds
 per ripgrep invocation, 16 MiB per file read). The report flags limits
 and incomplete searches. Exit codes follow `ask-files`.
 
+#### Paths through the code
+
+Ask how something gets from A to B to get the steps in execution order:
+
+```bash
+trace-code "Trace the path from pressing F7 to the window with the next finding"
+```
+
+```text
+1. src/Check.tsx:293 — "void goToFinding(event.shiftKey?-1:1);" [✓] — calls goToFinding
+2. src/Check.tsx:84 — "export async function goToFinding(direction){" [✓] — the function it calls [← 1: goToFinding]
+3. src/Panel.tsx:470 — "return createPortal(<div …" [✓] — renders the window [← 2: no shared name, check this link]
+```
+
+The model picks the steps and names the step each one follows from. Rust
+then looks in the files that were read for a name that connects the two
+steps: a function that one step calls, on its line or elsewhere in the same
+function, and the other belongs to, an event or route name, or a rare shared
+identifier. Names in comments and strings do not count as calls. `[← N: name]`
+shows that name. It is a hint, not proof that the call runs: read the source
+where the answer depends on a link, and where no name was found. There a step
+may be missing, or the connection has no common name.
+
 ### Quote checks
 
-The model returns IDs and short roles. Rust validates the IDs against the
+The model returns IDs and short roles. In `trace-code` an ID is the letter
+of the file and the line number, such as `B75`. Rust validates the IDs against the
 rows supplied to that request and renders each selection as
 `file:line — "excerpt" [✓] — role`. Duplicate IDs are ignored. Unknown IDs
 and malformed selections are reported and receive no mark.

@@ -205,20 +205,27 @@ mod tests {
         (name, file)
     }
 
+    /// Unlock by hand: a child that a parallel test is starting may hold a copy
+    /// of the file until its exec, and closing ours would leave the lock taken.
+    fn closed((name, file): (String, File)) -> String {
+        flock(&file, FlockOperation::Unlock).unwrap();
+        name
+    }
+
     #[test]
     fn cap_is_shared_and_never_truncates_the_newest_or_pinned_logs() {
         let (root, a) = fixture();
         let (_, b) = directories_at(&root.path, "b").unwrap();
         let (one, pin) = write(&root, &a, 1, 5, 10);
-        let two = write(&root, &b, 2, 5, 10).0;
-        let three = write(&root, &b, 3, 4, 10).0;
+        let two = closed(write(&root, &b, 2, 5, 10));
+        let three = closed(write(&root, &b, 3, 4, 10));
         assert!(a.exists(&one) && !b.exists(&two) && b.exists(&three));
         assert!(!b.exists("prev.log"));
-        drop(pin);
-        let four = write(&root, &b, 4, 13, 10).0;
+        closed((one.clone(), pin));
+        let four = closed(write(&root, &b, 4, 13, 10));
         assert!(!a.exists(&one) && !a.exists("last.log") && !b.exists(&three));
         assert_eq!(b.read(&four).unwrap().len(), 13);
-        let five = write(&root, &a, 5, 1, 10).0;
+        let five = closed(write(&root, &a, 5, 1, 10));
         assert!(!b.exists(&four) && a.exists(&five));
         std::fs::remove_dir_all(root.path).unwrap();
     }
@@ -235,10 +242,10 @@ mod tests {
         let mut active = create(&root, &a, "20260101-000000-1.log").unwrap();
         active.write_all(b"live").unwrap();
         for i in 2..=13 {
-            write(&root, &a, i, 1, 0);
+            closed(write(&root, &a, i, 1, 0));
         }
         assert_eq!(logs(&a, crate::paths::uid()).unwrap().len(), 10);
-        write(&root, &a, 14, 1, 1);
+        closed(write(&root, &a, 14, 1, 1));
         assert!(a.exists("20260101-000000-1.log") && a.exists(unrelated));
         assert_eq!(other.read(unrelated).unwrap(), b"outside");
         assert_eq!(a.read("20260101-custom.log").unwrap(), b"safe");
