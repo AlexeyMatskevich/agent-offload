@@ -7,6 +7,7 @@ pub use discovery::{discover, validate_glob};
 pub use prefilter::compile as compile_prefilter;
 
 use crate::client::{self, Error};
+use crate::names::setting;
 use crate::paths::{Kind, mask_secrets, open_checked, read_text_with_coverage};
 use crate::quotes::{self, Evidence, Selection};
 use crate::util::{fmt_tok, run_id, strip_ansi};
@@ -18,7 +19,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 fn budget(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(default)
+    setting(name).and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(default)
 }
 
 pub struct FileRef {
@@ -152,7 +153,7 @@ impl Input {
         s
     }
 
-    // A qrun invocation always has a single log. Its timestamp and PID
+    // A run-summary invocation always has a single log. Its timestamp and PID
     // belong in Rust's citations, but would invalidate the model's cache.
     fn label_run(&mut self, tag: &str) {
         for chunk in &mut self.chunks {
@@ -186,7 +187,7 @@ impl Usage {
             format!(" · cached {}/{}", self.cached, self.prompt)
         } else { String::new() };
         format!(
-            "Qwen ({}) · {} req. · read ~{} tok., answer {} · {:.1} s · effort {effort}{cache}",
+            "Local model ({}) · {} req. · read ~{} tok., answer {} · {:.1} s · effort {effort}{cache}",
             client::model(), self.calls, fmt_tok(self.prompt), fmt_tok(self.completion), started.elapsed().as_secs_f64()
         )
     }
@@ -259,7 +260,7 @@ fn hints(input: &Input, question: &str) -> Vec<(usize, String)> {
             let label = if matches < 12 && identifiers.iter().any(|s| row.contains(s)) {
                 matches += 1;
                 "literal match"
-            } else if !markdown && diagnostics < 60 && crate::qrun::diagnostic_row(row) {
+            } else if !markdown && diagnostics < 60 && crate::run::diagnostic_row(row) {
                 diagnostics += 1;
                 "log diagnostic"
             } else { continue };
@@ -282,8 +283,8 @@ fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run: Option
         return Err(Error::Other("no files given".into()));
     }
     let started = Instant::now();
-    let per_file = budget("QWEN_MAX_CHARS", 1_500_000) / files.len();
-    let chunk_size = budget("QWEN_CHUNK_CHARS", 60_000);
+    let per_file = budget("OFFLOAD_MAX_CHARS", 1_500_000) / files.len();
+    let chunk_size = budget("OFFLOAD_CHUNK_CHARS", 60_000);
     let mut input = Input::default();
     let mut focus = pattern.map(|re| prefilter::Focus::new(re, chunk_size, question));
     for f in files {
@@ -319,7 +320,7 @@ fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run: Option
             {"role":"system", "content":instructions(count, key == "focus")},
             {"role":"user", "content":format!("{source}\nQuestion: {question}\n{task}")}
         ]);
-        let r = client::chat(&messages, None, (count as u32 * 64).max(2048), &format!("qdigest-{rid}-{key}"), &effort)?;
+        let r = client::chat(&messages, None, (count as u32 * 64).max(2048), &format!("ask-{rid}-{key}"), &effort)?;
         usage.lock().unwrap().record(&r);
         Ok((r.message["content"].as_str().unwrap_or_default().to_string(), r.truncated))
     };
@@ -431,7 +432,7 @@ fn digest_inner(question: &str, files: &[FileRef], max_lines: usize, run: Option
         out.extend(notes);
     }
     if fallback {
-        out.push("Qwen selected no usable rows. Showing unranked local matches. Check relevance.".into());
+        out.push("The model selected no usable rows. Showing unranked local matches. Check relevance.".into());
     }
     out.extend([String::new(), text, String::new(), quotes::footer(stats)]);
     out.push(format!("Raw files: {}", files.iter().map(|f| f.real.display().to_string()).collect::<Vec<_>>().join(", ")));

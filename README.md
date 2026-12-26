@@ -1,8 +1,8 @@
 # agent-offload
 
 Keep noisy command output on disk and get a short diagnostic report with
-`qrun`. Failed commands automatically get a Qwen digest. From the project
-directory, ask `qdigest` about the documentation or `qlocate` about the code.
+`run-summary`. Failed commands automatically get a digest. From the project
+directory, ask `ask-files` about the documentation or `trace-code` about the code.
 Both can start from the question alone.
 
 These tools use a local OpenAI-compatible model server such as
@@ -16,6 +16,7 @@ tools through the included MCP server.
 - [Install](#install)
 - [Setup for Claude Code](#setup-for-claude-code)
 - [Setup for Codex](#setup-for-codex)
+- [Upgrading from 0.2](#upgrading-from-02)
 - [Environment variables](#environment-variables)
 - [Security model](#security-model)
 - [Helper scripts](#helper-scripts)
@@ -29,23 +30,23 @@ Start with what you already know. You can skip looking up files, measuring
 logs and guessing search terms.
 
 ```sh
-qrun -- cargo test
-qdigest "What should F7 and Shift+F7 do when spell checking is off?"
-qlocate "Where does the editor handle spell checking shortcuts?"
+run-summary -- cargo test
+ask-files "What should F7 and Shift+F7 do when spell checking is off?"
+trace-code "Where does the editor handle spell checking shortcuts?"
 ```
 
 The symlink name or the first argument to `agent-offload` selects the
-command (`run`, `digest`, `locate` or `mcp`).
+command (`run`, `ask-files`, `trace-code` or `mcp`).
 
 ```
-qrun [--tag NAME] [--watch ID|--no-watch] [--progress-file FILE] [--question "question"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
-qdigest [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] "question"
-qdigest [--lines N] [--prefilter REGEX] "question" file... | -
-qlocate [--root DIR] [--steps N] "what to find" [subdirs...]
-qwen-mcp            # MCP server (stdio): qwen_digest, qwen_locate, qwen_status
+run-summary [--tag NAME] [--watch ID|--no-watch] [--progress-file FILE] [--question "question"] [--digest|--no-digest] [--timeout SEC] [--tail N] -- command [args]
+ask-files [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] "question"
+ask-files [--lines N] [--prefilter REGEX] "question" file... | -
+trace-code [--root DIR] [--steps N] "what to find" [subdirs...]
+offload-mcp           # MCP server (stdio): ask_files, trace_code, model_status
 ```
 
-### qrun
+### run-summary
 
 Runs a command, saves its full output and prints the exit status, elapsed
 time, line count and size in KiB. The report includes recognized test summaries
@@ -53,26 +54,26 @@ and new error signatures compared with the previous run under the same tag.
 On failure it also looks for the first failed test, error, assertion values,
 source location and stack frame. These are pattern matches and may be incomplete.
 
-For comparison, `qrun` scans the last 16 MiB of the previous log. It keeps
+For comparison, `run-summary` scans the last 16 MiB of the previous log. It keeps
 up to 4,096 distinct normalized error signatures and 512 KiB of signature
 text per log, allowing extra space for the first eight examples from the
 current run. If the current log exceeds the budget, the count is a lower
 bound. If the previous log exceeds it, the report flags the skipped
 comparison and lists errors from the current run.
 
-Run tests, builds and browser checks with `qrun -- <command>`. By default,
-successful runs end with the local report. On a nonzero exit, Qwen also
+Run tests, builds and browser checks with `run-summary -- <command>`. By default,
+successful runs end with the local report. On a nonzero exit, the local model also
 analyzes the saved log and returns cited excerpts. If analysis fails, the
 diagnostics, log and original exit status remain available. If the sandbox
-blocks the model server, as Codex's does, `qrun` prints the `qwen_digest`
+blocks the model server, as Codex's does, `run-summary` prints the `ask_files`
 call that reads the same log from outside the sandbox. Only open the log or
-ask `qwen_digest` if the summary leaves a specific question open.
+ask `ask_files` if the summary leaves a specific question open.
 The model sees a stable per-tag log label so identical input can reuse the
 server's prompt cache. Citations still identify the actual timestamped log.
 When the backend reports cache usage for each request, the digest shows
 the number of cached input tokens over the total for that run.
 
-To prepare a digest, `qrun` streams the finished log. When the input exceeds
+To prepare a digest, `run-summary` streams the finished log. When the input exceeds
 the budget, it keeps the beginning, a rolling window at the end and selected
 diagnostic lines from the middle. The digest flags gaps. Verified excerpts
 keep their original line numbers.
@@ -88,50 +89,50 @@ keep their original line numbers.
 - Exit code: the command's own; 128+N if it was killed by signal N, 124 on
   timeout, 127 if it could not start, 2 on bad arguments (including a
   non-numeric `--timeout` or `--tail`) or an unusable log directory.
-- Logs live in `$QRUN_DIR/<tag>/` (default `$TMPDIR/qrun/<tag>/`, or
-  `/tmp/qrun/<tag>/` without `TMPDIR`). The links `last.log` and `prev.log`
+- Logs live in `$RUN_SUMMARY_DIR/<tag>/` (default `$TMPDIR/run-summary/<tag>/`, or
+  `/tmp/run-summary/<tag>/` without `TMPDIR`). The links `last.log` and `prev.log`
   point to the latest and previous logs when available. Without `--tag`,
   the tag combines the first words of the command with a short hash of
   the working directory and the full command.
-- At command completion, `qrun` removes the oldest eligible logs first to
-  keep up to 10 per tag and 1 GiB across all tags in `QRUN_DIR`. The current
-  log and any logs still in use by other `qrun` processes stay intact, so
+- At command completion, `run-summary` removes the oldest eligible logs first to
+  keep up to 10 per tag and 1 GiB across all tags in `RUN_SUMMARY_DIR`. The current
+  log and any logs still in use by other `run-summary` processes stay intact, so
   usage can exceed these limits until a later run.
 
 #### Waiting for long runs
 
-`qrun -- command` monitors progress automatically and prints a generated ID
+`run-summary -- command` monitors progress automatically and prints a generated ID
 if the command is still running after about a second. To start waiting
 immediately, choose a fresh ID for each run (1–64 ASCII letters, digits,
 `-` or `_`). For best compatibility, start with a letter or digit. You can
 reuse the same `--tag` for comparisons.
 
 ```sh
-qrun --watch editor-83b762 --tag editor -- cargo test
+run-summary --watch editor-83b762 --tag editor -- cargo test
 ```
 
-Keep that call alive. In a separate call with the same `PATH` and `QRUN_DIR`, run
+Keep that call alive. In a separate call with the same `PATH` and `RUN_SUMMARY_DIR`, run
 
 ```sh
-bwait --qrun editor-83b762
+bwait --run editor-83b762
 ```
 
-For a 36-hour background wait, use `bwait --qrun ID --max 129600` if the
+For a 36-hour background wait, use `bwait --run ID --max 129600` if the
 runner allows it. `--max` accepts up to 604800 s. Alerts and completion end
 the wait early. For remote jobs, run both commands on the worker as the same user.
-Set the same persistent `QRUN_DIR` outside the synchronized tree in both
+Set the same persistent `RUN_SUMMARY_DIR` outside the synchronized tree in both
 calls, since `nix develop` can change `TMPDIR`.
 
-| `bwait --qrun ID [--after N] [--max SEC]` exit | What to do |
+| `bwait --run ID [--after N] [--max SEC]` exit | What to do |
 |---|---|
-| 76 (`ATTENTION`) | Inspect the report. The command keeps running. To wait for the next event or completion, use `bwait --qrun ID --after N` with the printed event number. |
+| 76 (`ATTENTION`) | Inspect the report. The command keeps running. To wait for the next event or completion, use `bwait --run ID --after N` with the printed event number. |
 | 75 | The wait expired (default 280 s). Repeat the same wait, including any `--after N`. |
-| 4 | Watch state is missing or stale. Check the original call, ID and `QRUN_DIR`. |
-| 0 / 1 | The command succeeded / failed. Collect the original `qrun` result for the exact exit code, summary and any digest. |
+| 4 | Watch state is missing or stale. Check the original call, ID and `RUN_SUMMARY_DIR`. |
+| 0 / 1 | The command succeeded / failed. Collect the original `run-summary` result for the exact exit code, summary and any digest. |
 
 The first background check runs after 60 seconds. Short commands normally
 finish before that. The interval between later checks depends on the median
-of the last five successful monitored runs under the same tag in `QRUN_DIR`
+of the last five successful monitored runs under the same tag in `RUN_SUMMARY_DIR`
 (at least two samples) and how long the current command has been running.
 No duration hint or log format is required.
 
@@ -141,23 +142,23 @@ No duration hint or log format is required.
 | Between a minute and an hour, or no history yet | Two minutes |
 | Usually takes an hour or more, or already running for an hour | Five minutes |
 
-Set `QRUN_WATCH_INTERVAL` to override the adaptive interval. History stores
+Set `RUN_SUMMARY_WATCH_INTERVAL` to override the adaptive interval. History stores
 only whole seconds in the tag directory. Failed or timed-out commands and
 the time spent processing their logs do not affect the estimate.
 
 If the job writes results as it advances, add `--progress-file FILE` before
-`--`. The file can appear after launch. `qrun` checks only the metadata of
+`--`. The file can appear after launch. `run-summary` checks only the metadata of
 a nonempty regular file. File changes and log activity are independent hints.
 
-`qrun --watch ID -- cargo mutants ...` tracks `mutants.out/outcomes.json`
+`run-summary --watch ID -- cargo mutants ...` tracks `mutants.out/outcomes.json`
 automatically, respecting `-o`, `--output` and `CARGO_MUTANTS_OUTPUT`. For
 a shell wrapper or an output directory set in a config file, specify
 `--progress-file` explicitly.
 
-The watcher asks Qwen on schedule even when a counter advances, the log
+The watcher asks the local model on schedule even when a counter advances, the log
 keeps growing or the results file changes. It samples `/proc` for a
 baseline, an assessment or an alert, tracking CPU and I/O across visible
-members of the command's Linux process group. Qwen gets the program's
+members of the command's Linux process group. The local model gets the program's
 basename, historical duration, group and progress statistics and up to 12
 clipped, sanitized log lines. It can compare these with two previous
 observations, each retaining statistics and at most two log lines. The first
@@ -166,29 +167,29 @@ when available. Each background
 `WAKE` or `WAIT` decision has a 20 s timeout. New output cannot cancel a
 `WAKE`. Repeated `WAKE` decisions are coalesced until a `WAIT`.
 
-If Qwen is unavailable, disabled or times out, local checks alert after
+If the local model is unavailable, disabled or times out, local checks alert after
 120 s of silence and inactivity, 90 s without progress with at least 12
 repeated lines, or 300 s without progress. The watcher warns once per
 stall. At the limit (default 600 s without progress) it always alerts,
-even if the CPU is busy or Qwen says `WAIT`. This serves as a reminder
+even if the CPU is busy or the local model says `WAIT`. This serves as a reminder
 if an earlier warning already fired.
 
 An alert never stops the command. Use `--timeout` for an explicit deadline.
 `--no-watch` disables monitoring and preserves the automatic failure digest.
-`--no-digest` skips Qwen checks and the digest but keeps local monitoring.
+`--no-digest` skips model checks and the digest but keeps local monitoring.
 
-### qdigest
+### ask-files
 
 `--lines` or `-n` limits the number of excerpts in either mode (1–60,
 default 20). The raw files stay on disk.
 
 #### Discover documents under a project root
 
-With just a question, `qdigest` searches the current directory. Use
-`--root DIR` to choose a different project. Qwen suggests search terms and a
+With just a question, `ask-files` searches the current directory. Use
+`--root DIR` to choose a different project. The local model suggests search terms and a
 likely folder from the question, folder counts and an available README
 excerpt. Rust ranks passages across the project, including nearby text
-and headings. Qwen selects supporting excerpts, and Rust supplies paths
+and headings. The local model selects supporting excerpts, and Rust supplies paths
 relative to the root and original line numbers.
 
 By default, discovery looks for a top-level `README` and files ending in
@@ -207,7 +208,7 @@ an exhaustive count.
 #### Ask about known files or stdin
 
 Pass the file paths directly when you already have them, for example
-`qdigest "Which assertion failed first?" /path/to/run.log`. Use `-` to save
+`ask-files "Which assertion failed first?" /path/to/run.log`. Use `-` to save
 stdin in a private file. Omit `--root` and `--glob` in this mode.
 
 Long lines are split into overlapping excerpts of up to 360 Unicode characters.
@@ -226,10 +227,10 @@ For a specific rule in known documents, you can supply one case-insensitive
 Rust regex (up to 1024 UTF-8 bytes).
 
 ```sh
-qdigest --prefilter 'undo|rollback' "What survives an undo after a copy?" editing.md history.md
+ask-files --prefilter 'undo|rollback' "What survives an undo after a copy?" editing.md history.md
 ```
 
-The first pass searches masked physical lines in memory and sends Qwen
+The first pass searches masked physical lines in memory and sends the model
 matching paragraphs, their nearest preceding Markdown headings and up to
 two adjacent paragraphs on each side. Overlapping passages share IDs.
 The report shows the fraction of source excerpts sent. Citations still
@@ -241,13 +242,13 @@ gaps, the selection covers everything or it exceeds one chunk. Common
 English and Russian requests for exhaustive results also skip filtering.
 If the first answer is empty, incomplete, invalid or lacks evidence from a
 file, the tool retries on the standard input. Both passes count toward usage.
-The usual file budgets still apply. Automatic `qrun` analysis uses no filter.
+The usual file budgets still apply. Automatic `run-summary` analysis uses no filter.
 
 In both modes exit codes are 0 for success, 3 for partial coverage or invalid
 selections, 69 for an unreachable model server, 2 for bad arguments or a
 denied path, and 1 for other errors.
 
-### qlocate
+### trace-code
 
 Ask about a behavior, handler or caller in the current project. The model
 chooses files and symbols to investigate. You can set `--root DIR` to start
@@ -275,7 +276,7 @@ search. The index can itself be partial. Reads default to 120 lines and
 accept larger explicit ranges. Only visible text receives evidence IDs.
 Local safety limits still apply (4 MiB of raw ripgrep output, 30 seconds
 per ripgrep invocation, 16 MiB per file read). The report flags limits
-and incomplete searches. Exit codes follow `qdigest`.
+and incomplete searches. Exit codes follow `ask-files`.
 
 ### Quote checks
 
@@ -289,20 +290,20 @@ removal and secret masking. The model's role is an interpretation. Check the
 source before editing, especially if the file may have changed. An empty
 selection does not establish that a fact is absent.
 
-### MCP server (`qwen-mcp`)
+### MCP server (`offload-mcp`)
 
 JSON-RPC 2.0 over stdio, one message per line (protocol versions 2025-11-25,
 2025-06-18 and 2024-11-05), without batches.
 
 | Tool | Minimum arguments | What it does |
 |---|---|---|
-| `qwen_digest` | `question`, `root` | Find relevant documents and logs in the project |
-| `qwen_digest` | `question`, `paths` | Answer from specific files, such as a saved log |
-| `qwen_locate` | `question`, `root` | Trace behavior through the code |
-| `qwen_status` | none | model server health and the allowed roots |
+| `ask_files` | `question`, `root` | Find relevant documents and logs in the project |
+| `ask_files` | `question`, `paths` | Answer from specific files, such as a saved log |
+| `trace_code` | `question`, `root` | Trace behavior through the code |
+| `model_status` | none | model server health and the allowed roots |
 
 Use absolute paths for the project root and for known files. For instance,
-an agent can ask `qwen_digest` with just these arguments.
+an agent can ask `ask_files` with just these arguments.
 
 ```json
 {
@@ -311,18 +312,18 @@ an agent can ask `qwen_digest` with just these arguments.
 }
 ```
 
-- `qwen_digest` takes exactly one of `root` or a nonempty `paths` array.
+- `ask_files` takes exactly one of `root` or a nonempty `paths` array.
   Optional arguments are `glob` (discovery only), `prefilter` (regex) and
   `max_lines` (3–60 excerpts, default 20).
 - With `paths`, files that cannot be read are skipped. The answer covers the
   rest and starts with the list of skipped files and the reasons.
-- `qwen_locate` accepts optional `paths` (subdirectories to try first).
+- `trace_code` accepts optional `paths` (subdirectories to try first).
 
 The tools are annotated `readOnlyHint: true` and carry
 `_meta["anthropic/alwaysLoad"]`; the server's `instructions` tell the agent
 when to use them and how to interpret the excerpts.
 
-- Each MCP process admits up to `QWEN_MCP_CONCURRENCY` calls (default 2).
+- Each MCP process admits up to `OFFLOAD_CONCURRENCY` calls (default 2).
   Other calls wait up to 90 s before a "busy" error. A digest may send two
   chunk requests concurrently. The backend manages its own queue.
 - Code search has a 10-minute budget by default. The search checks the
@@ -334,21 +335,21 @@ when to use them and how to interpret the excerpts.
   stdin closes, running calls are cancelled the same way and the server exits
   within about 5 s.
 - The server never runs builds or tests. The agent runs them with
-  `qrun -- <command>` in its sandbox and can pass the log path to
-  `qwen_digest` for follow-up questions.
+  `run-summary -- <command>` in its sandbox and can pass the log path to
+  `ask_files` for follow-up questions.
 
 ## Install
 
 You need a local OpenAI-compatible chat-completions server with tool calling
-(for `qlocate`/`qwen_locate`), reachable over plain `http://`. The default
-address is `http://127.0.0.1:8090`; set `QWEN_URL` for another one (for
+(for `trace-code`/`trace_code`), reachable over plain `http://`. The default
+address is `http://127.0.0.1:8090`; set `OFFLOAD_URL` for another one (for
 example `http://127.0.0.1:8080` for llama.cpp's `llama-server`). `ripgrep`
-must be installed for `qlocate` and project discovery with `qdigest`.
+must be installed for `trace-code` and project discovery with `ask-files`.
 
 ### Nix flake
 
 The flake exports `packages.<system>.agent-offload` (the binary plus the
-`qrun`, `qdigest`, `qlocate`, `qwen-mcp` symlinks; ripgrep's path is baked in),
+`run-summary`, `ask-files`, `trace-code`, `offload-mcp` symlinks; ripgrep's path is baked in),
 `packages.<system>.agent-offload-scripts` (the [helper scripts](#helper-scripts),
 wrapped with their runtime dependencies) and `overlays.default` (both packages,
 built with your own nixpkgs). Systems: `x86_64-linux`, `aarch64-linux`.
@@ -387,7 +388,7 @@ Needs Rust 1.88 or later (edition 2024).
 ```sh
 cargo install --path .        # or: cargo install --git https://github.com/AlexeyMatskevich/agent-offload
 cd ~/.cargo/bin
-for n in qrun qdigest qlocate qwen-mcp; do ln -sf agent-offload "$n"; done
+for n in run-summary ask-files trace-code offload-mcp; do ln -sf agent-offload "$n"; done
 ```
 
 The helper scripts are plain files: copy `scripts/bin/*` to a directory on your
@@ -401,19 +402,19 @@ uses Node.js 24).
 Register the server once (user scope, so every project sees it):
 
 ```sh
-claude mcp add --scope user qwen -- "$(command -v qwen-mcp)"
+claude mcp add --scope user offload -- "$(command -v offload-mcp)"
 ```
 
 The absolute path helps when the desktop app has a different `PATH`. To give
 the server settings, add `-e KEY=value` options, for example:
 
 ```sh
-claude mcp add --scope user qwen -e QWEN_TOOLS_ROOTS_EXTRA="$HOME/src" -- "$(command -v qwen-mcp)"
+claude mcp add --scope user offload -e OFFLOAD_ROOTS_EXTRA="$HOME/src" -- "$(command -v offload-mcp)"
 ```
 
-Prefer `QWEN_TOOLS_ROOTS_EXTRA` here: it keeps the default roots, including
-`/tmp/claude-<uid>`, where sandboxed `qrun` writes its logs. If you set
-`QWEN_TOOLS_ROOTS` instead, include `/tmp/claude-$(id -u)` in it, or the
+Prefer `OFFLOAD_ROOTS_EXTRA` here: it keeps the default roots, including
+`/tmp/claude-<uid>`, where sandboxed `run-summary` writes its logs. If you set
+`OFFLOAD_ROOTS` instead, include `/tmp/claude-$(id -u)` in it, or the
 server cannot read those logs (see [Allowed roots](#allowed-roots)).
 
 Without an allow rule every call asks for permission, and in `claude -p` it is
@@ -421,21 +422,21 @@ refused. In `~/.claude/settings.json`:
 
 ```json
 {
-  "permissions": { "allow": ["mcp__qwen__*"] }
+  "permissions": { "allow": ["mcp__offload__*"] }
 }
 ```
 
-For `claude -p`: `--allowedTools "mcp__qwen__*"`. Check with `claude mcp list`
-and `/mcp`, then call `qwen_status` to see the allowed roots.
+For `claude -p`: `--allowedTools "mcp__offload__*"`. Check with `claude mcp list`
+and `/mcp`, then call `model_status` to see the allowed roots.
 
-Inside Claude Code's Bash sandbox, the CLI commands (`qrun`, `qdigest`,
-`qlocate`) reach the model server only through Claude Code's sandbox proxy,
+Inside Claude Code's Bash sandbox, the CLI commands (`run-summary`, `ask-files`,
+`trace-code`) reach the model server only through Claude Code's sandbox proxy,
 and only if its host is allowed: approve the network prompt, add the host to
 the sandbox's allowed domains in settings, or (in auto mode) name it in the
 command's `allowed_domains`. The client retries through `HTTP_PROXY` when the
 direct connection is refused or unreachable, and only if that proxy is on
 this machine (`localhost`, `127.0.0.0/8`, `::1`). If the sandbox blocks
-automatic analysis, use the printed log path with `qwen_digest` to answer
+automatic analysis, use the printed log path with `ask_files` to answer
 any remaining question. There is no need to rerun the command.
 
 ## Setup for Codex
@@ -443,35 +444,56 @@ any remaining question. There is no need to rerun the command.
 The quickest way is `codex mcp add`:
 
 ```sh
-codex mcp add qwen --env QWEN_TOOLS_ROOTS_EXTRA="$HOME/src" -- "$(command -v qwen-mcp)"
+codex mcp add offload --env OFFLOAD_ROOTS_EXTRA="$HOME/src" -- "$(command -v offload-mcp)"
 ```
 
-It writes the `[mcp_servers.qwen]` table and its `env` to
+It writes the `[mcp_servers.offload]` table and its `env` to
 `~/.codex/config.toml`. It has no flag for the timeout, so add
 `tool_timeout_sec = 300` to that table by hand (see below). The resulting
 table, if you prefer to write it yourself:
 
 ```toml
-[mcp_servers.qwen]
-command = "/path/to/qwen-mcp"   # the output of: command -v qwen-mcp
+[mcp_servers.offload]
+command = "/path/to/offload-mcp"   # the output of: command -v offload-mcp
 tool_timeout_sec = 300
 
-[mcp_servers.qwen.env]
-# Codex does not pass QWEN_* from your shell environment to the server:
+[mcp_servers.offload.env]
+# Codex does not pass OFFLOAD_* from your shell environment to the server:
 # set everything the server needs here (or list names in env_vars).
-# _EXTRA keeps the default roots, including /tmp/qrun for qrun's logs.
-QWEN_TOOLS_ROOTS_EXTRA = "/home/you/src"
-# QWEN_URL = "http://127.0.0.1:8080"
+# _EXTRA keeps the default roots, including /tmp/run-summary for run-summary's logs.
+OFFLOAD_ROOTS_EXTRA = "/home/you/src"
+# OFFLOAD_URL = "http://127.0.0.1:8080"
 ```
 
 Codex's default `tool_timeout_sec` is 60 s. 300 s covers typical calls, but
-one `qwen_digest` call can make several model requests (one per chunk of a
+one `ask_files` call can make several model requests (one per chunk of a
 large input, then a final selection if needed), each allowed up to
-`QWEN_TIMEOUT_MS`, and it may first wait up to 90 s for a free slot. For very
+`OFFLOAD_TIMEOUT_MS`, and it may first wait up to 90 s for a free slot. For very
 large inputs or a busy server, raise it (for example to 600) or lower
-`QWEN_MAX_CHARS`. Check with `codex mcp list` and `/mcp`. Codex also
+`OFFLOAD_MAX_CHARS`. Check with `codex mcp list` and `/mcp`. Codex also
 benefits from a short rules section in `~/.codex/AGENTS.md`; see
 [docs/agent-rules.md](docs/agent-rules.md).
+
+## Upgrading from 0.2
+
+Version 0.3 names the commands and tools after what they do:
+
+| 0.2 | 0.3 |
+| --- | --- |
+| `qrun`, `bwait --qrun` | `run-summary`, `bwait --run` |
+| `qdigest`, `qlocate` | `ask-files`, `trace-code` |
+| `qwen-mcp` with `qwen_digest`, `qwen_locate`, `qwen_status` | `offload-mcp` with `ask_files`, `trace_code`, `model_status` |
+| `qps` | `find-process` |
+| `QRUN_*` | `RUN_SUMMARY_*` |
+| `QWEN_DIGEST_EFFORT`, `QWEN_LOCATE_EFFORT` | `OFFLOAD_ASK_EFFORT`, `OFFLOAD_TRACE_EFFORT` |
+| `QWEN_TOOLS_ROOTS`, `QWEN_TOOLS_ROOTS_EXTRA`, `QWEN_MCP_CONCURRENCY` | `OFFLOAD_ROOTS`, `OFFLOAD_ROOTS_EXTRA`, `OFFLOAD_CONCURRENCY` |
+| other `QWEN_*` | `OFFLOAD_*` |
+
+The Nix packages still install the old command names. A program started by an
+old name keeps the old names in its output, log directory (`qrun`) and MCP
+tools, so existing agent rules and MCP configs keep working. Old variables
+apply when the new ones are not set. To switch, register `offload-mcp` as
+`offload`, allow `mcp__offload__*` and update the agent rules together.
 
 ## Environment variables
 
@@ -479,54 +501,55 @@ All are optional.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QWEN_URL` | `http://127.0.0.1:8090` | HTTP base URL for `/v1/chat/completions`, `/health` and optional `/tokenize`. |
-| `QWEN_MODEL` | unset | Sent as `model`. Unset: no `model` field, the server uses its loaded model (the stats line shows the name the server returns). |
-| `QWEN_EFFORT` | `low` | Shared `reasoning_effort` for both tasks. Basalt 0.3.14 with Qwen4 accepts `none` or `off` to disable thinking. |
-| `QWEN_DIGEST_EFFORT` | inherits `QWEN_EFFORT` | Overrides the shared level for `qrun`, `qdigest` and `qwen_digest`, including all chunks and final selection. |
-| `QWEN_LOCATE_EFFORT` | inherits `QWEN_EFFORT` | Overrides the shared level for every `qlocate` and `qwen_locate` turn. |
-| `QWEN_TIMEOUT_MS` | `300000` | Read timeout of one model request; `0` or a non-number means the default. |
-| `QWEN_CHUNK_CHARS` | `60000` | `qdigest`: chunk size for map-reduce over large inputs. |
-| `QWEN_MAX_CHARS` | `1500000` | For known files, `qdigest` divides this source budget equally, including space for IDs. Over budget, it keeps the start and end and reports gaps. Discovery uses this and `QWEN_CHUNK_CHARS` to bound the selected passages. |
-| `QWEN_CALL_BUDGET_MS` | `600000` | Search budget in milliseconds for `qlocate` and `qwen_locate`. |
-| `QWEN_MCP_CONCURRENCY` | `2` | MCP server: calls that may talk to the model at once. |
-| `QWEN_TOOLS_ROOTS` | see below | Colon-separated directories that may be read; replaces the default roots. |
-| `QWEN_TOOLS_ROOTS_EXTRA` | unset | Colon-separated directories added to the roots (default or `QWEN_TOOLS_ROOTS`). |
-| `QWEN_START_HINT` | unset | Text added to "model server is not reachable" errors, telling the user how to start it (e.g. `systemctl --user start llama-server`). Agents are told not to start it themselves. |
-| `QWEN_RG` | `rg` on `PATH` (the Nix build bakes in ripgrep's store path) | ripgrep binary for `qlocate` and `qdigest` discovery. |
-| `QRUN_DIR` | `$TMPDIR/qrun` or `/tmp/qrun` | Shared directory for `qrun` logs and watch state. |
-| `QRUN_MAX_LOG_BYTES` | `1073741824` | Total log budget in bytes across tags. Set to `0` to disable the byte limit and keep the 10-log limit per tag. |
-| `QRUN_WATCH_AFTER` | `60` | Seconds from launch to the first scheduled assessment. All three watch settings take positive whole seconds. |
-| `QRUN_WATCH_INTERVAL` | adaptive | Set a fixed number of seconds between assessments to override the 30, 120 or 300 second interval. |
-| `QRUN_WATCH_LIMIT` | `600` | Seconds without observed progress before a mandatory alert. |
-| `TMPDIR` | `/tmp` | Parent of the private `qrun` and `qdigest` directories. |
+| `OFFLOAD_URL` | `http://127.0.0.1:8090` | HTTP base URL for `/v1/chat/completions`, `/health` and optional `/tokenize`. |
+| `OFFLOAD_MODEL` | unset | Sent as `model`. Unset: no `model` field, the server uses its loaded model (the stats line shows the name the server returns). |
+| `OFFLOAD_EFFORT` | `low` | Shared `reasoning_effort` for both tasks. Basalt 0.3.14 with Qwen4 accepts `none` or `off` to disable thinking. |
+| `OFFLOAD_ASK_EFFORT` | inherits `OFFLOAD_EFFORT` | Overrides the shared level for `run-summary`, `ask-files` and `ask_files`, including all chunks and final selection. |
+| `OFFLOAD_TRACE_EFFORT` | inherits `OFFLOAD_EFFORT` | Overrides the shared level for every `trace-code` and `trace_code` turn. |
+| `OFFLOAD_TIMEOUT_MS` | `300000` | Read timeout of one model request; `0` or a non-number means the default. |
+| `OFFLOAD_CHUNK_CHARS` | `60000` | `ask-files`: chunk size for map-reduce over large inputs. |
+| `OFFLOAD_MAX_CHARS` | `1500000` | For known files, `ask-files` divides this source budget equally, including space for IDs. Over budget, it keeps the start and end and reports gaps. Discovery uses this and `OFFLOAD_CHUNK_CHARS` to bound the selected passages. |
+| `OFFLOAD_CALL_BUDGET_MS` | `600000` | Search budget in milliseconds for `trace-code` and `trace_code`. |
+| `OFFLOAD_CONCURRENCY` | `2` | MCP server: calls that may talk to the model at once. |
+| `OFFLOAD_ROOTS` | see below | Colon-separated directories that may be read; replaces the default roots. |
+| `OFFLOAD_ROOTS_EXTRA` | unset | Colon-separated directories added to the roots (default or `OFFLOAD_ROOTS`). |
+| `OFFLOAD_START_HINT` | unset | Text added to "model server is not reachable" errors, telling the user how to start it (e.g. `systemctl --user start llama-server`). Agents are told not to start it themselves. |
+| `OFFLOAD_RG` | `rg` on `PATH` (the Nix build bakes in ripgrep's store path) | ripgrep binary for `trace-code` and `ask-files` discovery. |
+| `RUN_SUMMARY_DIR` | `$TMPDIR/run-summary` or `/tmp/run-summary` | Shared directory for `run-summary` logs and watch state. |
+| `RUN_SUMMARY_MAX_LOG_BYTES` | `1073741824` | Total log budget in bytes across tags. Set to `0` to disable the byte limit and keep the 10-log limit per tag. |
+| `RUN_SUMMARY_WATCH_AFTER` | `60` | Seconds from launch to the first scheduled assessment. All three watch settings take positive whole seconds. |
+| `RUN_SUMMARY_WATCH_INTERVAL` | adaptive | Set a fixed number of seconds between assessments to override the 30, 120 or 300 second interval. |
+| `RUN_SUMMARY_WATCH_LIMIT` | `600` | Seconds without observed progress before a mandatory alert. |
+| `TMPDIR` | `/tmp` | Parent of the private `run-summary` and `ask-files` directories. |
 | `HTTP_PROXY` / `http_proxy` | unset | Used only when the direct connection to the model server is refused or unreachable, and only if the proxy is on this machine (sandbox proxies). A remote proxy is never used. |
 
 ### Allowed roots
 
-Files are read only inside the allowed roots. When `QWEN_TOOLS_ROOTS` is unset,
+Files are read only inside the allowed roots. When `OFFLOAD_ROOTS` is unset,
 the roots are:
 
 - the working directory of the process at startup, unless it is `/`, `$HOME`,
   a directory above `$HOME`, a shared directory such as `/tmp` (sticky or
   writable by everyone), or a directory above the temporary directories
   (`/tmp/claude-<uid>`, `$TMPDIR`); it is also skipped when `HOME` is unset or
-  empty. A skipped directory is named in `qwen_status` and the server's startup
-  line. For `qdigest`/`qlocate` this is the directory you run them in; for
-  `qwen-mcp` it is whatever directory the client starts the server in, so
-  check `qwen_status` and set `QWEN_TOOLS_ROOTS_EXTRA` (or `QWEN_TOOLS_ROOTS`)
+  empty. A skipped directory is named in `model_status` and the server's startup
+  line. For `ask-files`/`trace-code` this is the directory you run them in; for
+  `offload-mcp` it is whatever directory the client starts the server in, so
+  check `model_status` and set `OFFLOAD_ROOTS_EXTRA` (or `OFFLOAD_ROOTS`)
   if it is not your project;
 - `/tmp/claude-<uid>`, if it exists and belongs to you (Claude Code's sandbox
-  uses it as `TMPDIR`, so sandboxed `qrun` writes its logs there);
-- `/tmp/qrun`.
+  uses it as `TMPDIR`, so sandboxed `run-summary` writes its logs there);
+- `/tmp/run-summary` and `/tmp/qrun`, its name before 0.3.
 
-Always added, whatever `QWEN_TOOLS_ROOTS` says: the private `qrun` log
-directory (`$QRUN_DIR` or `$TMPDIR/qrun`) and `$TMPDIR/qdigest`, so the tools
-can read their own output. These come from the environment of the process
-itself: for `qwen-mcp` that is the MCP server's environment, which usually
+Always added, whatever `OFFLOAD_ROOTS` says: the private `run-summary` log
+directory (`$RUN_SUMMARY_DIR` or `$TMPDIR/run-summary`) and `$TMPDIR/ask-files`,
+so the tools can read their own output. The default directories are also
+allowed under their old names, `$TMPDIR/qrun` and `$TMPDIR/qdigest`. These come from the environment of the process
+itself: for `offload-mcp` that is the MCP server's environment, which usually
 differs from the agent's sandbox (an MCP server runs outside it). So when you
-set `QWEN_TOOLS_ROOTS`, include the directory your agent's `qrun` writes to
-(`/tmp/claude-$(id -u)` for Claude Code), or set the same `QRUN_DIR` for both.
-`QWEN_TOOLS_ROOTS_EXTRA` is appended last. Nix users
+set `OFFLOAD_ROOTS`, include the directory your agent's `run-summary` writes to
+(`/tmp/claude-$(id -u)` for Claude Code), or set the same `RUN_SUMMARY_DIR` for both.
+`OFFLOAD_ROOTS_EXTRA` is appended last. Nix users
 who want `result -> /nix/store/...` links to work can add `/nix/store`:
 a symlink from one allowed root into another is followed.
 
@@ -566,13 +589,13 @@ restricts itself:
   `GITHUB_TOKEN=...` or `DB_PASSWORD: ...`
   (values of 8 characters or more). Masking is pattern-based and best-effort:
   keep real secrets outside the allowed roots.
-- **Size limits.** For known files, `qdigest` reads at most the last 64 MiB,
+- **Size limits.** For known files, `ask-files` reads at most the last 64 MiB,
   with line numbers still counted from the start. Discovery skips files
-  larger than 4 MiB. In `qlocate`, `read` sees the last 16 MiB and keeps
+  larger than 4 MiB. In `trace-code`, `read` sees the last 16 MiB and keeps
   original line numbers. Earlier lines return an error. The `search` tool
   shows text only from the first 16 MiB of each file. Binary files (NUL
   bytes) and files whose skipped part is over 8 GiB are refused.
-- **Private write directories.** `qrun` and `qdigest -` write only into a
+- **Private write directories.** `run-summary` and `ask-files -` write only into a
   private directory (`0700`, owned by you, opened without following links);
   files are created exclusively with mode `0600`, and log rotation is a rename
   and a relative symlink (`last.log`) inside that directory. If the directory
@@ -589,10 +612,10 @@ is in its header comment.
 
 | Command | What it does |
 |---|---|
-| `bwait` | Use [`--qrun ID`](#waiting-for-long-runs) for a progress alert (76) or completion. Other modes wait for a `.done` file (`--file`, `--code-file`), a log line (`--log L --until RE`, `--fail RE`), a PID (`--pid`), or a job started with `bwait start NAME -- cmd`. They return 0 on completion, 1 on job failure, 3 for a `--fail` match, 4 if the process vanished without a code, 75 on reaching `--max` (repeat the wait), 2 for bad arguments. |
+| `bwait` | Use [`--run ID`](#waiting-for-long-runs) for a progress alert (76) or completion. Other modes wait for a `.done` file (`--file`, `--code-file`), a log line (`--log L --until RE`, `--fail RE`), a PID (`--pid`), or a job started with `bwait start NAME -- cmd`. They return 0 on completion, 1 on job failure, 3 for a `--fail` match, 4 if the process vanished without a code, 75 on reaching `--max` (repeat the wait), 2 for bad arguments. |
 | `rgs` | Windows of ±80 characters around each match, up to 10 matches per file and 40 in total, with a summary of omitted matches. Use `--per-file N --max N` for N occurrences in one file. |
 | `gstat` | Like `git diff --stat`, but binary files (PNG snapshots and the like) are folded into one counter line. `gstat --show REV` for one commit. |
-| `qps` | Process search (`qps PATTERN`, `qps -x NAME`) that leaves out your own wrapper, cuts lines to 160 characters and folds child processes into a counter. |
+| `find-process` | Process search (`find-process PATTERN`, `find-process -x NAME`) that leaves out your own wrapper, cuts lines to 160 characters and folds child processes into a counter. |
 | `codex-final` | Extracts the final answer of `codex exec` from its log into `<log name without extension>.final.md` next to the log and prints its outline (`-q`: without the outline). Exit 1: no answer; 2: the run did not finish, the answer may be intermediate. |
 | `chromium-quiet` | Filter for Chromium/Electron stderr noise; `CQ_UNIQUE=1` prints each distinct message once. |
 | `docsync` | Offline helper for a Claude Docs ↔ local markdown loop: `scan`, `decode`, `ids`, `check`. Reads only local Claude Code session transcripts; never calls MCP. |
@@ -602,7 +625,7 @@ is in its header comment.
 
 [docs/agent-rules.md](docs/agent-rules.md) has paste-in sections for
 `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` that tell agents when to use
-`qwen_digest`/`qwen_locate` and the helper scripts.
+`ask_files`/`trace_code` and the helper scripts.
 
 ## Limitations
 
@@ -612,9 +635,9 @@ is in its header comment.
   key. It is meant for a server on localhost.
 - Requests carry `reasoning_effort` and an `x-session-id` header (used by
   servers that keep a conversation in a slot); a server that rejects unknown
-  fields will not work. `qlocate` needs tool calling (`tools`,
+  fields will not work. `trace-code` needs tool calling (`tools`,
   `tool_choice: "auto"`).
-- `qwen_status` calls `GET /health` and shows the fields `status`, `model`,
+- `model_status` calls `GET /health` and shows the fields `status`, `model`,
   `loaded` and `max_context` when the server returns them; a server without
   `/health` reports an error there even if chat works.
 - The model can miss relevant text or misinterpret a genuine excerpt.
@@ -626,15 +649,15 @@ is in its header comment.
 ### Backend
 
 Any local OpenAI-compatible chat-completions server should do. agent-offload
-defaults to `http://127.0.0.1:8090`; set `QWEN_URL` to wherever your server
+defaults to `http://127.0.0.1:8090`; set `OFFLOAD_URL` to wherever your server
 listens. With llama.cpp, start `llama-server` with a model that supports tool
-calling and set `QWEN_URL=http://127.0.0.1:8080` (its default port).
+calling and set `OFFLOAD_URL=http://127.0.0.1:8080` (its default port).
 
 ## Development
 
 ```sh
 cargo build --release
-QWEN_RG="$(command -v rg)" cargo test --release   # unit tests, including secret-leak tests through the real rg
+OFFLOAD_RG="$(command -v rg)" cargo test --release   # unit tests, including secret-leak tests through the real rg
 cargo clippy --release
 BIN="$PWD/scripts/bin" bash scripts/tests/test-bwait.sh
 BIN="$PWD/scripts/bin" bash scripts/tests/test-rgs.sh

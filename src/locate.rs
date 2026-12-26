@@ -1,7 +1,8 @@
-//! locate: Qwen searches a directory on its own (read-only: search/read/list) and
+//! trace-code: the model searches a directory on its own (read-only: search/read/list) and
 //! selects line IDs. Rust renders the corresponding paths and checked source excerpts.
 
 use crate::client::{self, Error};
+use crate::names::setting;
 use crate::paths::{Kind, RG_EXCLUDES, check_path, found_file, mask_secrets, open_checked, read_text_with_coverage};
 use crate::quotes;
 use crate::util::{clip, run_id, strip_ansi};
@@ -145,8 +146,8 @@ fn rg(args: &[String], cwd: &Path, search: &mut Search) -> Result<String, String
 }
 
 pub(crate) fn rg_within(args: &[String], cwd: &Path, timeout: Duration) -> Result<(String, bool), String> {
-    // QWEN_RG_DEFAULT is set by the Nix build (path to rg in /nix/store), no wrapper script.
-    let bin = std::env::var("QWEN_RG").unwrap_or_else(|_| option_env!("QWEN_RG_DEFAULT").unwrap_or("rg").into());
+    // OFFLOAD_RG_DEFAULT is set by the Nix build (path to rg in /nix/store), no wrapper script.
+    let bin = setting("OFFLOAD_RG").unwrap_or_else(|| option_env!("OFFLOAD_RG_DEFAULT").unwrap_or("rg").into());
     // The user's rg config (RIPGREP_CONFIG_PATH) may enable --follow,
     // --no-ignore or --pre: disable it, only we set the flags.
     let mut child = Command::new(bin)
@@ -540,8 +541,8 @@ fn search_budget(raw: Option<&str>) -> Duration {
 
 pub fn locate(question: &str, root: &str, paths: &[String], max_steps: usize) -> Result<Outcome, Error> {
     let root = check_path(root, Path::new("/"), Kind::Dir).map_err(Error::Other)?;
-    let session = format!("qlocate-{}", run_id());
-    let budget = search_budget(std::env::var("QWEN_CALL_BUDGET_MS").ok().as_deref());
+    let session = format!("trace-{}", run_id());
+    let budget = search_budget(setting("OFFLOAD_CALL_BUDGET_MS").as_deref());
     let capacity = capacity(client::health().ok().as_ref());
     let window = Window {
         left: CONTEXT.min(capacity.saturating_sub(OUTPUT_TOKENS as usize)),
@@ -592,7 +593,7 @@ fn locate_with(
     let mut retried = false;
     for step in 0..max_steps {
         if step > 0 && started.elapsed() >= budget {
-            search.partial.insert("QWEN_CALL_BUDGET_MS deadline");
+            search.partial.insert("OFFLOAD_CALL_BUDGET_MS deadline");
             force_last = true;
         }
         if step + 1 == max_steps && !force_last {
@@ -704,7 +705,7 @@ fn locate_with(
                     String::new()
                 }
                 Ok(_) if started.elapsed() >= budget => {
-                    search.partial.insert("QWEN_CALL_BUDGET_MS deadline");
+                    search.partial.insert("OFFLOAD_CALL_BUDGET_MS deadline");
                     force_last = true;
                     "Search time limit reached.".into()
                 }
@@ -747,7 +748,7 @@ fn locate_with(
     }
     let (text, mut st) = search.evidence.render(&answer, 15);
     let mut meta = format!(
-        "Qwen ({}) · {calls} turns, {} tool calls · {:.1}K tok. total · {peak} peak prompt tokens · {:.1} s · root {} · effort {}",
+        "Local model ({}) · {calls} turns, {} tool calls · {:.1}K tok. total · {peak} peak prompt tokens · {:.1} s · root {} · effort {}",
         client::model(),
         search.calls.len(),
         prompt as f64 / 1000.0,
@@ -944,7 +945,7 @@ mod tests {
 
     #[test]
     fn configured_deadline_and_context_force_a_tool_free_final_answer() {
-        for (budget, tokens, reason) in [(Duration::ZERO, 123, "QWEN_CALL_BUDGET_MS"), (Duration::MAX, 109_990, "context limit")] {
+        for (budget, tokens, reason) in [(Duration::ZERO, 123, "OFFLOAD_CALL_BUDGET_MS"), (Duration::MAX, 109_990, "context limit")] {
             let mut n = 0;
             let result = locate_with("test", Path::new("."), &[], 20, budget, Window::default(), |_, tools| {
                 n += 1;

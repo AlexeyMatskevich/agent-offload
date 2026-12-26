@@ -1,6 +1,6 @@
 [package]
 name = "agent-offload"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Offload log digests and code search from coding agents to a local OpenAI-compatible model (CLI + MCP server)"
@@ -8,7 +8,7 @@ license = "MIT"
 
 # serde_json and regex come from the ecosystem's own authors (serde, rust-lang/regex); cap-std and
 # cap-fs-ext (Bytecode Alliance) restrict file access to inside opened directories.
-# rustix (Bytecode Alliance, already in the tree via cap-std) sends signals to qrun's process group.
+# rustix (Bytecode Alliance, already in the tree via cap-std) sends signals to the command's process group.
 # HTTP to the model server is our own, on std::net: only a local address and the sandbox proxy.
 [dependencies]
 serde_json = "1"

@@ -12,8 +12,9 @@
 //!   the kernel guarantees "inside the root" but not "the same file" - a symlink inside
 //!   the root could be swapped for .git/config between the check and the open;
 //! - no keys, secrets, agent configs or .git;
-//! - token-like values are masked before Qwen sees the text.
+//! - token-like values are masked before the model sees the text.
 
+use crate::names::{LOG_DIRS, STDIN_DIRS, setting_from};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, MetadataExt as CapMetadataExt, OpenOptions, OpenOptionsExt as CapOpenOptionsExt};
 use regex::Regex;
@@ -37,7 +38,7 @@ struct RootsConfig {
     note: Option<String>,
 }
 
-/// Canonical path; for a directory that does not exist yet (qrun creates it later),
+/// Canonical path; for a directory that does not exist yet (run-summary creates it later),
 /// the canonical parent plus the name.
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
@@ -67,29 +68,30 @@ fn cwd_refusal(cwd: &Path, home: &Path, tmps: &[&Path]) -> Option<&'static str> 
 }
 
 /// Roots:
-/// - QWEN_TOOLS_ROOTS (separated by ":") replaces the default roots entirely;
+/// - OFFLOAD_ROOTS (separated by ":") replaces the default roots entirely;
 /// - by default, the directory the process was started in (Claude Code and Codex
 ///   start the MCP server in the project directory), unless cwd_refusal rejects it
 ///   (and never without HOME: there is no telling whether it is the home directory); plus
-///   /tmp/claude-<uid> if it exists and is ours (qrun writes there in the Claude
-///   Code sandbox: it is the sandbox's TMPDIR), and /tmp/qrun (qrun without TMPDIR).
+///   /tmp/claude-<uid> if it exists and is ours (run-summary writes there in the Claude
+///   Code sandbox: it is the sandbox's TMPDIR), and /tmp/run-summary (run-summary without TMPDIR).
 ///   /tmp as a whole is not opened: it holds other users' and service directories that the sandbox hides;
-/// - always, qrun's and qdigest's own private directories ($QRUN_DIR or
-///   $TMPDIR/qrun, $TMPDIR/qdigest), otherwise qrun could not read its own log;
-/// - QWEN_TOOLS_ROOTS_EXTRA (separated by ":") is added to either variant.
+/// - always, the private directories of run-summary and ask-files ($RUN_SUMMARY_DIR or
+///   $TMPDIR/run-summary, $TMPDIR/ask-files), otherwise run-summary could not read its own log.
+///   Default directories are also allowed under their old names;
+/// - OFFLOAD_ROOTS_EXTRA (separated by ":") is added to either variant.
 ///
 /// `env` reads environment variables (replaced in tests).
 fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf>, tmp: &Path) -> RootsConfig {
-    let var = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+    let var = |k: &str| setting_from(k, env).filter(|v| !v.trim().is_empty());
     let list = |raw: String| raw.split(':').filter(|s| !s.is_empty()).map(|p| canon(Path::new(p))).collect::<Vec<_>>();
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut note = None;
-    match var("QWEN_TOOLS_ROOTS") {
+    match var("OFFLOAD_ROOTS") {
         Some(raw) => paths.extend(list(raw)),
         None => {
             let home = var("HOME").map(|h| canon(Path::new(&h)));
             let claude_tmp = PathBuf::from(format!("/tmp/claude-{}", uid()));
-            let how = "set QWEN_TOOLS_ROOTS to your project directories";
+            let how = "set OFFLOAD_ROOTS to your project directories";
             match (cwd.map(|d| canon(&d)), home) {
                 (Err(e), _) => note = Some(format!("no working directory ({e}); {how}")),
                 // Without HOME there is no telling whether this is the home directory: do not open it.
@@ -104,13 +106,15 @@ fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf
             if std::fs::symlink_metadata(&claude_tmp).is_ok_and(|m| m.is_dir() && m.uid() == uid()) {
                 paths.push(claude_tmp);
             }
-            paths.push(canon(Path::new("/tmp/qrun")));
+            paths.extend(LOG_DIRS.map(|d| canon(&Path::new("/tmp").join(d))));
         }
     }
-    let qrun_dir = var("QRUN_DIR").map(PathBuf::from).unwrap_or_else(|| tmp.join("qrun"));
-    paths.push(canon(&qrun_dir));
-    paths.push(canon(&tmp.join("qdigest")));
-    if let Some(extra) = var("QWEN_TOOLS_ROOTS_EXTRA") {
+    match var("RUN_SUMMARY_DIR") {
+        Some(dir) => paths.push(canon(Path::new(&dir))),
+        None => paths.extend(LOG_DIRS.map(|d| canon(&tmp.join(d)))),
+    }
+    paths.extend(STDIN_DIRS.map(|d| canon(&tmp.join(d))));
+    if let Some(extra) = var("OFFLOAD_ROOTS_EXTRA") {
         paths.extend(list(extra));
     }
     let mut seen = std::collections::HashSet::new();
@@ -241,7 +245,7 @@ impl Roots {
 
     fn outside(&self) -> String {
         let roots: Vec<_> = self.paths.iter().map(|r| r.display().to_string()).collect();
-        format!("outside the allowed roots ({}); the user can add directories with QWEN_TOOLS_ROOTS or QWEN_TOOLS_ROOTS_EXTRA", roots.join(", "))
+        format!("outside the allowed roots ({}); the user can add directories with OFFLOAD_ROOTS or OFFLOAD_ROOTS_EXTRA", roots.join(", "))
     }
 
     /// The root containing the resolved path (the deepest matching one),
@@ -471,7 +475,7 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 });
 
 /// Token- and password-like values are replaced with a label. Applied to everything
-/// sent to Qwen and to the text that quotes are checked against.
+/// sent to the model and to the text that quotes are checked against.
 pub fn mask_secrets(s: &str) -> String {
     // The whole private key, not just the BEGIN line: a file with a key may
     // have a harmless name (deploy_key, a hard link in the project). Newlines
@@ -729,7 +733,7 @@ mod tests {
     }
 
     /// Default roots: the launch directory (except /, $HOME and directories above it),
-    /// qrun/qdigest's own directories always, QWEN_TOOLS_ROOTS replaces, _EXTRA adds.
+    /// the commands' own directories always, OFFLOAD_ROOTS replaces, _EXTRA adds.
     #[test]
     fn default_roots() {
         let base = std::env::temp_dir().join(format!("qt-defroots-{}", std::process::id()));
@@ -746,26 +750,26 @@ mod tests {
         let covered = |p: PathBuf| c.paths.iter().any(|r| p.starts_with(r));
         // the launch directory is a root (or lies inside another root: the test TMPDIR may be inside /tmp/claude-<uid>)
         assert!(c.paths.contains(&proj) || covered(proj.clone()), "{:?}", c.paths);
-        assert!(covered(tmp.join("qrun")) && covered(tmp.join("qdigest")), "{:?}", c.paths);
+        assert!(LOG_DIRS.iter().chain(&STDIN_DIRS).all(|d| covered(tmp.join(d))), "{:?}", c.paths);
         assert!(!c.paths.iter().any(|p| p == &home || p == Path::new("/")), "{:?}", c.paths);
 
         for cwd in [home.clone(), base.clone(), PathBuf::from("/")] {
             let c = roots_from(&env_of(vec![("HOME", h.clone())]), Ok(cwd.clone()), &tmp);
             assert!(!c.paths.contains(&cwd), "{cwd:?}: {:?}", c.paths);
-            assert!(c.note.as_deref().is_some_and(|n| n.contains("QWEN_TOOLS_ROOTS")), "{:?}", c.note);
+            assert!(c.note.as_deref().is_some_and(|n| n.contains("OFFLOAD_ROOTS")), "{:?}", c.note);
         }
 
         let c = roots_from(
             &env_of(vec![
                 ("HOME", h.clone()),
-                ("QWEN_TOOLS_ROOTS", extra.display().to_string()),
-                ("QWEN_TOOLS_ROOTS_EXTRA", format!("{}:", proj.display())),
-                ("QRUN_DIR", base.join("logs").display().to_string()),
+                ("OFFLOAD_ROOTS", extra.display().to_string()),
+                ("OFFLOAD_ROOTS_EXTRA", format!("{}:", proj.display())),
+                ("RUN_SUMMARY_DIR", base.join("logs").display().to_string()),
             ]),
             Ok(home.clone()),
             &tmp,
         );
-        assert_eq!(c.paths, vec![extra.clone(), canon(&base.join("logs")), tmp.join("qdigest"), proj.clone()]);
+        assert_eq!(c.paths, vec![extra.clone(), canon(&base.join("logs")), tmp.join("ask-files"), tmp.join("qdigest"), proj.clone()]);
         assert!(c.note.is_none());
         std::fs::remove_dir_all(&base).ok();
     }
@@ -783,7 +787,7 @@ mod tests {
             let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
             let c = roots_from(&get, Ok(home.clone()), &tmp);
             assert!(!c.paths.contains(&home), "{env:?}: {:?}", c.paths);
-            assert!(c.note.as_deref().is_some_and(|n| n.contains("HOME is not set") && n.contains("QWEN_TOOLS_ROOTS")), "{:?}", c.note);
+            assert!(c.note.as_deref().is_some_and(|n| n.contains("HOME is not set") && n.contains("OFFLOAD_ROOTS")), "{:?}", c.note);
         }
         std::fs::remove_dir_all(&base).ok();
     }

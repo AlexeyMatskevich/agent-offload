@@ -1,9 +1,10 @@
-//! qrun owns the child and remains the only authority on its exit status.
+//! run-summary owns the child and remains the only authority on its exit status.
 //! The model has no tools. A verdict can publish an alert, never send a signal.
 use super::events::Events;
 use super::progress::{Checkpoint, Progress};
 use super::telemetry::{Activity, Group};
 use crate::client;
+use crate::names::{names, setting_os};
 use crate::util::{clip, run_id, say, stamp};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -60,7 +61,7 @@ impl Schedule {
 }
 
 fn seconds(key: &str) -> Result<Option<u64>, String> {
-    let Some(value) = std::env::var_os(key) else { return Ok(None) };
+    let Some(value) = setting_os(key) else { return Ok(None) };
     value
         .to_str()
         .and_then(|v| v.parse().ok())
@@ -86,7 +87,7 @@ enum Probe {
 fn decide(data: Value) -> Decision {
     let messages = json!([{"role":"system", "content":PROMPT},{"role":"user", "content":data.to_string()}]);
     let effort = client::Task::Digest.effort();
-    if let Ok(reply) = client::chat(&messages, None, 1024, &format!("qrun-watch-{}", run_id()), &effort)
+    if let Ok(reply) = client::chat(&messages, None, 1024, &format!("watch-{}", run_id()), &effort)
         && !reply.truncated
     {
         match reply.message["content"].as_str().map(str::trim) {
@@ -109,7 +110,7 @@ impl Pending {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let worker = std::thread::Builder::new()
-            .name("qrun-watch".into())
+            .name("watch".into())
             .spawn(move || {
                 client::set_cancel(Some(flag));
                 decide(data)
@@ -190,9 +191,9 @@ impl Observer {
         if matches!(mode, Mode::Off) {
             return Ok(None);
         }
-        let next_check = seconds("QRUN_WATCH_AFTER")?.unwrap_or(60);
-        let fixed = seconds("QRUN_WATCH_INTERVAL")?;
-        let limit = seconds("QRUN_WATCH_LIMIT")?.unwrap_or(600);
+        let next_check = seconds("RUN_SUMMARY_WATCH_AFTER")?.unwrap_or(60);
+        let fixed = seconds("RUN_SUMMARY_WATCH_INTERVAL")?;
+        let limit = seconds("RUN_SUMMARY_WATCH_LIMIT")?.unwrap_or(600);
         let (id, events) = if let Mode::Named(id) = mode {
             let events = Events::start(&id, path)?;
             (id, Some(events))
@@ -285,7 +286,7 @@ impl Observer {
         if let Some(log) = &self.log
             && let Err(e) = self.progress.sample(log, now)
         {
-            eprintln!("qrun: log sampling unavailable: {e}");
+            eprintln!("{}: log sampling unavailable: {e}", names().run);
             self.log = None;
         }
         if self.checkpoint.as_mut().is_some_and(Checkpoint::changed) {
@@ -375,7 +376,7 @@ impl Observer {
         }
         if self.events.is_none() {
             self.events = Some(Events::start(&self.id, &self.path)?);
-            say(&format!("qrun: watching · bwait --qrun {}", self.id));
+            say(&format!("{}: watching · bwait {} {}", names().run, names().wait, self.id));
         }
         self.refresh(now);
         let stale = now - self.progress.advanced_at;
@@ -405,7 +406,7 @@ impl Observer {
             }
         }
         let early = if wake {
-            Some("Qwen WAKE")
+            Some("model WAKE")
         } else if self.degraded {
             self.fallback(now)
         } else {
@@ -416,7 +417,7 @@ impl Observer {
             let report = report(reason, now, &self.progress, &self.stats);
             events.alert(&report)?;
             self.alerts += 1;
-            say(&format!("qrun: ATTENTION {} · event {}\n{report}", self.id, self.alerts));
+            say(&format!("{}: ATTENTION {} · event {}\n{report}", names().run, self.id, self.alerts));
             return Ok(());
         }
         events.heartbeat()
@@ -426,11 +427,11 @@ impl Observer {
         if let Some(events) = &mut self.events
             && let Err(e) = events.done(code)
         {
-            eprintln!("qrun: {e}");
+            eprintln!("{}: {e}", names().run);
         }
         if self.checkpoint.is_some() || self.alerts + self.waits + self.wakes + self.unavailable > 0 {
             say(&format!(
-                "watch {} · alerts {} · Qwen WAIT {} WAKE {} unavailable {} · result updates {}",
+                "watch {} · alerts {} · model WAIT {} WAKE {} unavailable {} · result updates {}",
                 self.id, self.alerts, self.waits, self.wakes, self.unavailable, self.progress.checkpoints
             ));
         }
@@ -572,10 +573,10 @@ mod tests {
     #[test]
     fn remind_once_at_limit_after_an_early_alert() {
         let mut alert = Alert::None;
-        assert!(alert.trigger(false, Some("Qwen WAKE")).is_some());
-        assert!(alert.trigger(false, Some("Qwen WAKE")).is_none());
+        assert!(alert.trigger(false, Some("model WAKE")).is_some());
+        assert!(alert.trigger(false, Some("model WAKE")).is_none());
         assert!(alert.trigger(true, None).is_some());
-        assert!(alert.trigger(true, Some("Qwen WAKE")).is_none());
+        assert!(alert.trigger(true, Some("model WAKE")).is_none());
     }
 
     #[test]

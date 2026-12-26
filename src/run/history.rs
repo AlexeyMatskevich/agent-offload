@@ -4,7 +4,7 @@ use crate::privdir::Private;
 use rustix::fs::{FlockOperation, flock};
 use std::io::{self, Read, Write};
 
-const NAME: &str = ".qrun-durations.json";
+const NAME: &str = ".durations.json";
 const KEEP: usize = 5;
 const MAX_BYTES: usize = 1 + KEEP * 21; // JSON array of up to five u64s
 
@@ -44,7 +44,7 @@ fn append(dir: &Private, seconds: u64) -> io::Result<()> {
     }
     samples.push(seconds);
     let data = serde_json::to_vec(&samples)?;
-    let tmp = format!(".qrun-durations-{}", crate::util::run_id());
+    let tmp = format!(".durations-{}", crate::util::run_id());
     let mut file = dir.create_new(&tmp)?;
     if let Err(e) = file.write_all(&data).and_then(|_| dir.rename(&tmp, NAME)) {
         let _ = dir.remove(&tmp);
@@ -56,7 +56,7 @@ fn append(dir: &Private, seconds: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qrun::directories_at;
+    use crate::run::directories_at;
 
     fn fixture() -> (Private, Private) {
         let root = std::env::temp_dir().join(format!("qt-history-{}", crate::util::run_id()));

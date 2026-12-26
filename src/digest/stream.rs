@@ -1,5 +1,5 @@
-//! Bounded input selection for a finished qrun log. Keep a prefix, a rolling
-//! suffix, and the physical diagnostic lines already located by qrun. File
+//! Bounded input selection for a finished run-summary log. Keep a prefix, a rolling
+//! suffix, and the physical diagnostic lines already located by run-summary. File
 //! length determines the time spent counting lines, never the retained size.
 use super::{Input, mask_secrets, strip_ansi};
 use regex::Regex;

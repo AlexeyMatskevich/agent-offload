@@ -2,10 +2,11 @@
 //! Any local server with this API works (for example, llama.cpp llama-server).
 //! If the direct connection is refused and HTTP_PROXY is set to a local address
 //! (the Claude Code sandbox proxy), the request is retried through the proxy: the sandbox
-//! lets traffic to the QWEN_URL address through only that way, and only if the command is allowed.
+//! lets traffic to the OFFLOAD_URL address through only that way, and only if the command is allowed.
 //! A proxy on a non-local address is not used: otherwise, with the model server
 //! down, file text would leave the machine.
 
+use crate::names::{names, setting};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -29,13 +30,13 @@ pub fn cancelled() -> bool {
     CANCEL.with(|x| x.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
 }
 
-/// Model server address, QWEN_URL. Default http://127.0.0.1:8090;
+/// Model server address, OFFLOAD_URL. Default http://127.0.0.1:8090;
 /// llama.cpp llama-server defaults to 8080.
 pub fn base_url() -> String {
-    std::env::var("QWEN_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "http://127.0.0.1:8090".into())
+    setting("OFFLOAD_URL").filter(|v| !v.is_empty()).unwrap_or_else(|| "http://127.0.0.1:8090".into())
 }
 
-/// host:port from QWEN_URL, for hints about the sandbox's allowed_domains.
+/// host:port from OFFLOAD_URL, for hints about the sandbox's allowed_domains.
 pub fn host_port() -> String {
     let base = base_url();
     match parse_url(&base) {
@@ -44,32 +45,32 @@ pub fn host_port() -> String {
     }
 }
 
-/// QWEN_MODEL. If unset, the request has no model field: a single-model server
+/// OFFLOAD_MODEL. If unset, the request has no model field: a single-model server
 /// (for example, llama.cpp llama-server) answers with its own.
 fn model_env() -> Option<String> {
-    std::env::var("QWEN_MODEL").ok().filter(|v| !v.is_empty())
+    setting("OFFLOAD_MODEL").filter(|v| !v.is_empty())
 }
 
 /// Model name from the server's last response.
 static SERVED_MODEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Model name for the stats line: QWEN_MODEL, otherwise what the server reported.
+/// Model name for the stats line: OFFLOAD_MODEL, otherwise what the server reported.
 pub fn model() -> String {
     model_env()
         .or_else(|| SERVED_MODEL.lock().ok().and_then(|m| m.clone()))
         .unwrap_or_else(|| "server default".into())
 }
 
-/// QWEN_START_HINT: how the user starts the model server (for example,
+/// OFFLOAD_START_HINT: how the user starts the model server (for example,
 /// "systemctl --user start llama-server"). For agents, only as a hint to pass to the user.
 fn start_hint() -> String {
-    match std::env::var("QWEN_START_HINT") {
-        Ok(h) if !h.trim().is_empty() => format!(" ({})", h.trim()),
+    match setting("OFFLOAD_START_HINT") {
+        Some(h) if !h.trim().is_empty() => format!(" ({})", h.trim()),
         _ => String::new(),
     }
 }
 fn timeout() -> Duration {
-    timeout_from(std::env::var("QWEN_TIMEOUT_MS").ok())
+    timeout_from(setting("OFFLOAD_TIMEOUT_MS"))
 }
 
 /// 0 or a non-number means the default: a socket does not accept a zero timeout
@@ -107,8 +108,10 @@ impl std::fmt::Display for Error {
             ),
             Error::Blocked(why) => write!(
                 f,
-                "The sandbox blocks the connection to the local model server at {} ({why}). Use the MCP tool qwen_digest or qwen_locate: it runs outside the sandbox.",
-                base_url()
+                "The sandbox blocks the connection to the local model server at {} ({why}). Use the MCP tool {} or {}: it runs outside the sandbox.",
+                base_url(),
+                names().ask_tool,
+                names().trace_tool
             ),
             Error::Other(s) => f.write_str(s),
         }
@@ -288,7 +291,7 @@ fn unavailable(status: u16, body: &str) -> Error {
 
 fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, String)]) -> Result<Value, Error> {
     let base = base_url();
-    let u = parse_url(&base).ok_or_else(|| Error::Other(format!("QWEN_URL is not http://: {base}")))?;
+    let u = parse_url(&base).ok_or_else(|| Error::Other(format!("OFFLOAD_URL is not http://: {base}")))?;
     let hostport = format!("{}:{}", u.host, u.port);
     let target = format!("{}{}", u.path.trim_end_matches('/'), path);
     let direct = build(method, &target, &hostport, headers, body);
@@ -324,9 +327,9 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                     return Err(Error::Down(format!("{e}; HTTP_PROXY ({host}) is not on this machine, so it is not used for the model server")));
                 }
                 _ if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                    // The server responds, but generation did not finish within QWEN_TIMEOUT_MS.
+                    // The server responds, but generation did not finish within OFFLOAD_TIMEOUT_MS.
                     return Err(Error::Other(format!(
-                        "the local model server did not answer within {} s (QWEN_TIMEOUT_MS); narrow the question or the files",
+                        "the local model server did not answer within {} s (OFFLOAD_TIMEOUT_MS); narrow the question or the files",
                         timeout().as_secs()
                     )));
                 }
@@ -370,15 +373,15 @@ pub enum Task { Digest, Locate }
 impl Task {
     fn resolve(self, get: impl Fn(&str) -> Option<String>) -> String {
         let (specific, default) = match self {
-            Self::Digest => ("QWEN_DIGEST_EFFORT", "low"),
-            Self::Locate => ("QWEN_LOCATE_EFFORT", "low"),
+            Self::Digest => ("OFFLOAD_ASK_EFFORT", "low"),
+            Self::Locate => ("OFFLOAD_TRACE_EFFORT", "low"),
         };
-        [specific, "QWEN_EFFORT"].iter().filter_map(|name| get(name))
+        [specific, "OFFLOAD_EFFORT"].iter().filter_map(|name| get(name))
             .find(|v| !v.trim().is_empty()).unwrap_or_else(|| default.into())
     }
 
     pub fn effort(self) -> String {
-        self.resolve(|name| std::env::var(name).ok())
+        self.resolve(setting)
     }
 }
 
@@ -431,9 +434,9 @@ mod tests {
     #[test]
     fn task_effort_precedes_global_and_ignores_blank_values() {
         let get = |key: &str| match key {
-            "QWEN_EFFORT" => Some("none".into()),
-            "QWEN_LOCATE_EFFORT" => Some("high".into()),
-            "QWEN_DIGEST_EFFORT" => Some(" ".into()),
+            "OFFLOAD_EFFORT" => Some("none".into()),
+            "OFFLOAD_TRACE_EFFORT" => Some("high".into()),
+            "OFFLOAD_ASK_EFFORT" => Some(" ".into()),
             _ => None,
         };
         assert_eq!(Task::Digest.resolve(get), "none");
@@ -475,7 +478,7 @@ mod tests {
         assert!(local_proxy(Some(String::new())).is_ok_and(|u| u.is_none()));
     }
 
-    /// QWEN_TIMEOUT_MS=0 does not turn into "server unavailable".
+    /// OFFLOAD_TIMEOUT_MS=0 does not turn into "server unavailable".
     #[test]
     fn zero_timeout_means_default() {
         assert_eq!(timeout_from(Some("0".into())), Duration::from_secs(300));

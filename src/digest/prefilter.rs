@@ -168,7 +168,7 @@ impl<'a> Focus<'a> {
         Ok((
             Some(rows),
             format!(
-                "Prefilter: Qwen saw {}/{} source rows (matches and context). Not exhaustive. Omit prefilter to widen the search.",
+                "Prefilter: the model saw {}/{} source rows (matches and context). Not exhaustive. Omit prefilter to widen the search.",
                 self.allowed.len(),
                 self.total
             ),

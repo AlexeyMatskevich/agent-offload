@@ -72,12 +72,12 @@ n=0; while IFS= read -r x; do [[ $x == 'bwait: running'* ]] && n=$((n+1)); done 
 out=$("$B" g --grep '^(not ok|# (pass|fail))' --max 30 --width 50); expect grep 0 $? "$out" 'not ok 2 - b\n# pass 1\n# fail 1$'
 out=$("$B" g --max 30 --tail 3 --width 40); expect width 0 $? "$out" '0{40}…'
 
-# 13. combined with qrun: the qrun summary is the last lines of the job log
-if command -v qrun >/dev/null; then
-  export QRUN_DIR=$BWAIT_DIR/qrun
-  "$B" start q -- qrun --no-digest --tag bwait-test -- 'echo "ℹ tests 3"; echo "ℹ pass 3"; sleep 2' >/dev/null
-  out=$("$B" q --max 60 --tail 6); expect qrun 0 $? "$out" 'qrun: exit 0'
-else echo "SKIP qrun (not in PATH)"; fi
+# 13. combined with run-summary: its summary is the last lines of the job log
+if command -v run-summary >/dev/null; then
+  export RUN_SUMMARY_DIR=$BWAIT_DIR/runs
+  "$B" start q -- run-summary --no-digest --tag bwait-test -- 'echo "ℹ tests 3"; echo "ℹ pass 3"; sleep 2' >/dev/null
+  out=$("$B" q --max 60 --tail 6); expect run-summary 0 $? "$out" 'run-summary: exit 0'
+else echo "SKIP run-summary (not in PATH)"; fi
 
 # 14. argument errors
 out=$("$B" 2>&1); expect usage 2 $? "$out" 'nothing to wait for'
@@ -124,9 +124,13 @@ echo "$$ 1" > "$BWAIT_DIR/reuse.pid"   # PID of a live process (this shell), but
 out=$("$B" reuse --max 5 --tail 0); expect pid-reuse 4 $? "$out" 'vanished without an exit code'
 
 # The scripts package can be tested without installing the Rust package.
-printf '#!%s\nprintf "%%s\\n" "$@"\nexit 76\n' "$(command -v bash)" > "$W/qrun"
-chmod +x "$W/qrun"
-out=$(PATH="$W:$PATH" "$B" --qrun unique-14 --after 2 --max 0)
-expect qrun-watch 76 $? "$out" '^--wait\nunique-14\n--after\n2\n--max\n0$'
+for name in run-summary qrun; do
+  printf '#!%s\nprintf "%%s\\n" "${0##*/}" "$@"\nexit 76\n' "$(command -v bash)" > "$W/$name"
+  chmod +x "$W/$name"
+done
+out=$(PATH="$W:$PATH" "$B" --run unique-14 --after 2 --max 0)
+expect watch 76 $? "$out" '^run-summary\n--wait\nunique-14\n--after\n2\n--max\n0$'
+out=$(PATH="$W:$PATH" "$B" --qrun unique-14)
+expect watch-old-name 76 $? "$out" '^qrun\n--wait\nunique-14$'
 
 echo "total: $pass PASS, $fail FAIL"; rm -rf "$BWAIT_DIR"; [ $fail -eq 0 ]

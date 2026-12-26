@@ -1,6 +1,7 @@
 //! A private, per-run snapshot shared with bwait. A heartbeat retains the latest
 //! alert so that a waiter attaching after the alert can still see it.
 
+use crate::names::names;
 use crate::privdir::Private;
 use crate::util::{clip, run_id, say, stamp};
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ const DIR: &str = ".watch";
 const STALE: Duration = Duration::from_secs(30);
 const START_GRACE: Duration = Duration::from_secs(10);
 const RETAIN: Duration = Duration::from_secs(7 * 86400);
-const USAGE: &str = "bwait --qrun ID [--after N] [--max SEC]  (qrun --wait ID ...)
+const USAGE: &str = "bwait {wait} ID [--after N] [--max SEC]  ({run} --wait ID ...)
 Wait for an alert (76) or command exit (0 success, 1 failure).
 Use --after N to skip an alert already seen. Missing or stale state returns 4.
 Wait budget in seconds: 0 checks once, default 280, maximum 604800. Still running returns 75.";
@@ -143,7 +144,8 @@ fn poll(dir: &Private, id: &str, after: u64, budget: Duration) -> Result<i32, St
                 if state["status"] == "attention" && event > after {
                     let report = state["report"].as_str().ok_or("invalid watch report")?;
                     say(&format!(
-                        "bwait: ATTENTION {id} · event {event} · command still running\nlog: {log}\n{report}\nResume: bwait --qrun {id} --after {event}"
+                        "bwait: ATTENTION {id} · event {event} · command still running\nlog: {log}\n{report}\nResume: bwait {} {id} --after {event}",
+                        names().wait
                     ));
                     return Ok(76);
                 }
@@ -155,7 +157,7 @@ fn poll(dir: &Private, id: &str, after: u64, budget: Duration) -> Result<i32, St
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if start.elapsed() >= budget.min(START_GRACE) {
                     say(&format!(
-                        "bwait: LOST {id} · no state in {}. Check ID, QRUN_DIR and the original call.",
+                        "bwait: LOST {id} · no state in {}. Check ID, RUN_SUMMARY_DIR and the original call.",
                         dir.path.display()
                     ));
                     return Ok(4);
@@ -170,11 +172,11 @@ fn poll(dir: &Private, id: &str, after: u64, budget: Duration) -> Result<i32, St
 
 pub(super) fn wait(argv: &[String]) -> i32 {
     if matches!(argv, [arg] if arg == "--help" || arg == "-h") {
-        say(USAGE);
+        say(&names().fill(USAGE));
         return 0;
     }
     let invalid = || {
-        say(&format!("bwait: invalid arguments\n{USAGE}"));
+        say(&names().fill(&format!("bwait: invalid arguments\n{USAGE}")));
         2
     };
     let Some((id, args)) = argv.split_first().filter(|(s, _)| valid(s)) else { return invalid() };

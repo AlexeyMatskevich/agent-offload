@@ -1,4 +1,4 @@
-//! Activity in qrun's child process group, as visible from qrun's PID namespace.
+//! Activity in the command's process group, as visible from this process's PID namespace.
 //! Never collect arguments, environment variables or process names.
 use std::collections::HashMap;
 use std::fs;

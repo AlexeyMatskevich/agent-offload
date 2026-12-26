@@ -92,7 +92,7 @@ fn documents(root: &Path, glob: Option<&str>) -> Result<(Vec<String>, bool), Str
     Ok((files, limited))
 }
 
-// All text sent to Qwen comes from checked descriptors. A symlink swap to a
+// All text sent to the model comes from checked descriptors. A symlink swap to a
 // different allowed project is not permission to read outside this root.
 fn read(root: &Path, path: &str, remaining: &mut u64) -> Option<String> {
     let (f, real) = open_checked(path, root, Kind::File).ok()?;
@@ -451,7 +451,7 @@ pub fn discover(
             return Err(Error::Other("call cancelled".into()));
         }
         let messages = json!([{"role":"system","content":system},{"role":"user","content":prompt}]);
-        let r = client::chat(&messages, None, max, &format!("qdigest-{run}-{stage}"), &effort)?;
+        let r = client::chat(&messages, None, max, &format!("ask-{run}-{stage}"), &effort)?;
         usage.record(&r);
         Ok((r.message["content"].as_str().unwrap_or("").to_string(), r.truncated))
     };
@@ -488,7 +488,7 @@ pub fn discover(
             }
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
-        let size = budget("QWEN_CHUNK_CHARS", 60_000).min(budget("QWEN_MAX_CHARS", 1_500_000)).min(60_000);
+        let size = budget("OFFLOAD_CHUNK_CHARS", 60_000).min(budget("OFFLOAD_MAX_CHARS", 1_500_000)).min(60_000);
         let cap = (limit + 12).max(24);
         let system = super::evidence_instructions(
             cap,

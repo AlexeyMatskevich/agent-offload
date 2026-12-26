@@ -4,7 +4,7 @@
 #   bwait            - blocking wait for a run started elsewhere (.done file, log line, PID) with a summary
 #   rgs              - markdown search with a +-80 character window and limits instead of whole paragraphs
 #   gstat            - changed files, binaries (PNG) folded into a count
-#   qps              - process search without its own wrapper, lines cut
+#   find-process     - process search without its own wrapper, lines cut
 #   codex-final      - the final answer of `codex exec` from its log into a separate file
 #   chromium-quiet   - filter for Electron/Chromium stderr noise
 #   docsync          - offline helper for the md <-> Claude Docs loop (reads the transcript, never calls MCP)
@@ -14,7 +14,7 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "agent-offload-scripts";
-  version = "0.1.0";
+  version = "0.2.0";
 
   src = lib.fileset.toSource {
     root = ../scripts;
@@ -35,6 +35,7 @@ stdenvNoCC.mkDerivation {
     for f in $out/bin/*; do
       wrapProgram "$f" --prefix PATH : ${runtimePath}
     done
+    ln -s find-process $out/bin/qps  # the name used before 0.2
     runHook postInstall
   '';
 

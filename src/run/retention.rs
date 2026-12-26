@@ -1,6 +1,7 @@
-//! Retention is shared by all tags below one private QRUN_DIR. Directory
+//! Retention is shared by all tags below one private RUN_SUMMARY_DIR. Directory
 //! locking serializes publication and pruning, never the child or inference.
-//! The log's own lock stays held until qrun has finished reading it.
+//! The log's own lock stays held until the command has finished reading it.
+use crate::names::{names, setting_os};
 use crate::privdir::Private;
 use cap_fs_ext::DirExt;
 use cap_std::fs::MetadataExt;
@@ -11,12 +12,12 @@ use std::io::{self, Read, Write};
 use std::sync::LazyLock;
 
 const DEFAULT_BYTES: u64 = 1 << 30;
-const USAGE: &str = ".qrun-bytes";
+const USAGE: &str = ".log-bytes";
 const PER_TAG: usize = 10;
 
 pub(super) fn limit() -> Result<u64, String> {
-    let Some(value) = std::env::var_os("QRUN_MAX_LOG_BYTES") else { return Ok(DEFAULT_BYTES) };
-    value.to_str().and_then(|v| v.parse().ok()).ok_or_else(|| "QRUN_MAX_LOG_BYTES needs a non-negative integer".into())
+    let Some(value) = setting_os("RUN_SUMMARY_MAX_LOG_BYTES") else { return Ok(DEFAULT_BYTES) };
+    value.to_str().and_then(|v| v.parse().ok()).ok_or_else(|| "RUN_SUMMARY_MAX_LOG_BYTES needs a non-negative integer".into())
 }
 
 fn lock(root: &Private) -> io::Result<cap_std::fs::File> {
@@ -156,7 +157,7 @@ fn prune(root: &Private, dir: &Private, bytes: u64, limit: u64) -> io::Result<()
         Some(n) if n <= limit => n,
         _ => sweep(root, uid, limit)?,
     };
-    let tmp = format!(".qrun-bytes-{}", crate::util::run_id());
+    let tmp = format!(".log-bytes-{}", crate::util::run_id());
     let mut f = root.create_new(&tmp)?;
     if let Err(e) = write!(f, "{day} {amount}").and_then(|_| root.rename(&tmp, USAGE)) {
         let _ = root.remove(&tmp);
@@ -169,7 +170,7 @@ pub(super) fn publish(root: &Private, dir: &Private, name: &str, bytes: u64, lim
     let _guard = match lock(root) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("qrun: log rotation skipped: {e}");
+            eprintln!("{}: log rotation skipped: {e}", names().run);
             return None;
         }
     };
@@ -177,10 +178,10 @@ pub(super) fn publish(root: &Private, dir: &Private, name: &str, bytes: u64, lim
     // Keep the comparison valid even when the budget evicts this baseline.
     let previous = super::open_prev(dir);
     if let Err(e) = prune(root, dir, bytes, limit) {
-        eprintln!("qrun: could not finish log retention: {e}");
+        eprintln!("{}: could not finish log retention: {e}", names().run);
     }
     if limit > 0 && bytes > limit {
-        eprintln!("qrun: current log exceeds QRUN_MAX_LOG_BYTES, kept intact");
+        eprintln!("{}: current log exceeds RUN_SUMMARY_MAX_LOG_BYTES, kept intact", names().run);
     }
     previous
 }
@@ -188,7 +189,7 @@ pub(super) fn publish(root: &Private, dir: &Private, name: &str, bytes: u64, lim
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qrun::directories_at;
+    use crate::run::directories_at;
 
     fn fixture() -> (Private, Private) {
         let base = std::env::temp_dir().join(format!("qt-retention-{}", crate::util::run_id()));

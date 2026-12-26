@@ -1,21 +1,23 @@
-//! agent-offload: a single binary; the command is chosen by the symlink name (qrun, qdigest,
-//! qlocate, qwen-mcp) or by the first argument (agent-offload run|digest|locate|mcp).
+//! agent-offload: a single binary; the command is chosen by the symlink name (run-summary, ask-files,
+//! trace-code, offload-mcp) or by the first argument (agent-offload run|ask-files|trace-code|mcp).
 
 mod client;
 mod digest;
 mod locate;
 mod mcp;
+mod names;
 mod paths;
 mod privdir;
-mod qrun;
+mod run;
 mod quotes;
 mod util;
 
+use names::names;
 use std::path::Path;
 
-const QDIGEST_USAGE: &str = "qdigest [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] \"question\"
-  qdigest [--lines N] [--prefilter REGEX] \"question\" file... | -
-  command | qdigest \"question\" -
+const ASK_USAGE: &str = "{ask} [--root DIR] [--glob GLOB] [--lines N] [--prefilter REGEX] \"question\"
+  {ask} [--lines N] [--prefilter REGEX] \"question\" file... | -
+  command | {ask} \"question\" -
 
 With no files, search documents and logs under DIR (default current directory).
 --glob selects visible files by pattern instead of default document extensions.
@@ -27,7 +29,7 @@ The role after [✓] is a model interpretation.
 (case-insensitive Rust regex). Omit for counts and exhaustive searches.
 Exit code: 3 - partial result or invalid selections, 69 - model server unavailable.";
 
-const QLOCATE_USAGE: &str = "qlocate [--root DIR] [--steps N] \"what to find\" [subdirs...]
+const TRACE_USAGE: &str = "{trace} [--root DIR] [--steps N] \"what to find\" [subdirs...]
 
 Search read-only inside the root (default current directory). Return up to
 15 source excerpts with model interpretations. --steps sets the turn ceiling
@@ -48,7 +50,7 @@ pub fn num_arg<T: std::str::FromStr>(v: Option<&String>) -> Option<T> {
     v.and_then(|v| v.parse().ok())
 }
 
-fn qdigest(argv: Vec<String>) -> i32 {
+fn ask_files(argv: Vec<String>) -> i32 {
     let mut max_lines: usize = 20;
     let mut pattern = None;
     let (mut root, mut glob) = (None, None);
@@ -59,14 +61,14 @@ fn qdigest(argv: Vec<String>) -> i32 {
             flag @ ("--root" | "--glob") => {
                 i += 1;
                 let Some(value) = argv.get(i).filter(|s| !s.trim().is_empty()) else {
-                    eprintln!("qdigest: {flag} needs a value\n{QDIGEST_USAGE}");
+                    eprintln!("{}: {flag} needs a value\n{}", names().ask, names().fill(ASK_USAGE));
                     return 2;
                 };
                 if flag == "--root" {
                     root = Some(value.as_str());
                 } else {
                     if let Err(e) = digest::validate_glob(value) {
-                        eprintln!("qdigest: {e}");
+                        eprintln!("{}: {e}", names().ask);
                         return 2;
                     }
                     glob = Some(value.as_str());
@@ -75,13 +77,13 @@ fn qdigest(argv: Vec<String>) -> i32 {
             "--prefilter" => {
                 i += 1;
                 let Some(raw) = argv.get(i) else {
-                    eprintln!("qdigest: --prefilter needs a regex\n{QDIGEST_USAGE}");
+                    eprintln!("{}: --prefilter needs a regex\n{}", names().ask, names().fill(ASK_USAGE));
                     return 2;
                 };
                 match digest::compile_prefilter(raw) {
                     Ok(re) => pattern = Some(re),
                     Err(e) => {
-                        eprintln!("qdigest: {e}");
+                        eprintln!("{}: {e}", names().ask);
                         return 2;
                     }
                 }
@@ -89,13 +91,13 @@ fn qdigest(argv: Vec<String>) -> i32 {
             "--lines" | "-n" => {
                 i += 1;
                 let Some(n) = num_arg(argv.get(i)) else {
-                    eprintln!("qdigest: --lines needs a number\n{QDIGEST_USAGE}");
+                    eprintln!("{}: --lines needs a number\n{}", names().ask, names().fill(ASK_USAGE));
                     return 2;
                 };
                 max_lines = n;
             }
             "-h" | "--help" => {
-                util::say(QDIGEST_USAGE);
+                util::say(&names().fill(ASK_USAGE));
                 return 0;
             }
             _ => rest.push(argv[i].clone()),
@@ -103,7 +105,7 @@ fn qdigest(argv: Vec<String>) -> i32 {
         i += 1;
     }
     if rest.first().is_none_or(|q| q.trim().is_empty()) || (rest.len() > 1 && (root.is_some() || glob.is_some())) {
-        eprintln!("{QDIGEST_USAGE}");
+        eprintln!("{}", names().fill(ASK_USAGE));
         return 2;
     }
     let question = rest.remove(0);
@@ -111,18 +113,18 @@ fn qdigest(argv: Vec<String>) -> i32 {
     if rest.is_empty() {
         let root = match paths::check_path(root.unwrap_or("."), &cwd, paths::Kind::Dir) {
             Ok(real) => real,
-            Err(e) => { eprintln!("qdigest: {e}"); return 2; }
+            Err(e) => { eprintln!("{}: {e}", names().ask); return 2; }
         };
         return show_digest(digest::discover(&question, &root, glob, pattern.as_ref(), max_lines.clamp(1, 60)));
     }
     let mut files = Vec::new();
     for p in rest {
         if p == "-" {
-            // Private directory $TMPDIR/qdigest (0700, not a symlink), file 0600 via create_new.
-            let dir = match privdir::open_in(&privdir::tmp_root(), "qdigest", "set TMPDIR to a directory that only you can write, e.g. TMPDIR=$XDG_RUNTIME_DIR") {
+            // Private directory $TMPDIR/ask-files (0700, not a symlink), file 0600 via create_new.
+            let dir = match privdir::open_in(&privdir::tmp_root(), names().ask, "set TMPDIR to a directory that only you can write, e.g. TMPDIR=$XDG_RUNTIME_DIR") {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("qdigest: {e}");
+                    eprintln!("{}: {e}", names().ask);
                     return 2;
                 }
             };
@@ -130,7 +132,7 @@ fn qdigest(argv: Vec<String>) -> i32 {
             let mut buf = Vec::new();
             let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
             if let Err(e) = dir.create_new(&name).and_then(|mut f| std::io::Write::write_all(&mut f, &buf)) {
-                eprintln!("qdigest: {}: {e}", dir.path.join(&name).display());
+                eprintln!("{}: {}: {e}", names().ask, dir.path.join(&name).display());
                 return 2;
             }
             files.push(digest::FileRef { display: name.clone(), real: dir.path.join(&name) });
@@ -138,7 +140,7 @@ fn qdigest(argv: Vec<String>) -> i32 {
             match paths::check_path(&p, &cwd, paths::Kind::File) {
                 Ok(real) => files.push(digest::FileRef { display: p, real }),
                 Err(e) => {
-                    eprintln!("qdigest: {e}");
+                    eprintln!("{}: {e}", names().ask);
                     return 2;
                 }
             }
@@ -154,13 +156,13 @@ fn show_digest(outcome: Result<digest::Outcome, client::Error>) -> i32 {
             if o.stats.incomplete() { 3 } else { 0 }
         }
         Err(e) => {
-            eprintln!("qdigest: {e}");
+            eprintln!("{}: {e}", names().ask);
             exit_for(&e)
         }
     }
 }
 
-fn qlocate(argv: Vec<String>) -> i32 {
+fn trace_code(argv: Vec<String>) -> i32 {
     let mut root = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ".".into());
     let mut steps = locate::MAX_STEPS;
     let mut rest = Vec::new();
@@ -170,7 +172,7 @@ fn qlocate(argv: Vec<String>) -> i32 {
             "--root" => {
                 i += 1;
                 let Some(r) = argv.get(i) else {
-                    eprintln!("qlocate: --root needs a directory\n{QLOCATE_USAGE}");
+                    eprintln!("{}: --root needs a directory\n{}", names().trace, names().fill(TRACE_USAGE));
                     return 2;
                 };
                 root = std::fs::canonicalize(r).map(|p| p.display().to_string()).unwrap_or_else(|_| r.clone());
@@ -178,17 +180,17 @@ fn qlocate(argv: Vec<String>) -> i32 {
             "--steps" => {
                 i += 1;
                 let Some(n) = num_arg(argv.get(i)) else {
-                    eprintln!("qlocate: --steps needs a number\n{QLOCATE_USAGE}");
+                    eprintln!("{}: --steps needs a number\n{}", names().trace, names().fill(TRACE_USAGE));
                     return 2;
                 };
                 if !(2..=locate::MAX_STEPS).contains(&n) {
-                    eprintln!("{QLOCATE_USAGE}");
+                    eprintln!("{}", names().fill(TRACE_USAGE));
                     return 2;
                 }
                 steps = n;
             }
             "-h" | "--help" => {
-                util::say(QLOCATE_USAGE);
+                util::say(&names().fill(TRACE_USAGE));
                 return 0;
             }
             _ => rest.push(argv[i].clone()),
@@ -196,12 +198,12 @@ fn qlocate(argv: Vec<String>) -> i32 {
         i += 1;
     }
     if rest.is_empty() {
-        eprintln!("{QLOCATE_USAGE}");
+        eprintln!("{}", names().fill(TRACE_USAGE));
         return 2;
     }
-    // A root that cannot be read is treated like a qdigest path: exit code 2.
+    // A root that cannot be read is treated like an ask-files path: exit code 2.
     if let Err(e) = paths::check_path(&root, Path::new("/"), paths::Kind::Dir) {
-        eprintln!("qlocate: {e}");
+        eprintln!("{}: {e}", names().trace);
         return 2;
     }
     let question = rest.remove(0);
@@ -211,7 +213,7 @@ fn qlocate(argv: Vec<String>) -> i32 {
             if o.stats.incomplete() { 3 } else { 0 }
         }
         Err(e) => {
-            eprintln!("qlocate: {e}");
+            eprintln!("{}: {e}", names().trace);
             exit_for(&e)
         }
     }
@@ -234,21 +236,18 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let cmd = match prog.as_str() {
-        "qrun" => "run".to_string(),
-        "qdigest" => "digest".to_string(),
-        "qlocate" => "locate".to_string(),
-        "qwen-mcp" => "mcp".to_string(),
-        _ if !args.is_empty() => args.remove(0),
-        _ => String::new(),
+    let cmd = match names::started_as(&prog) {
+        Some(command) => command.to_string(),
+        None if !args.is_empty() => args.remove(0),
+        None => String::new(),
     };
     let code = match cmd.as_str() {
-        "run" => qrun::main(args),
-        "digest" => qdigest(args),
-        "locate" => qlocate(args),
+        "run" => run::main(args),
+        "ask-files" => ask_files(args),
+        "trace-code" => trace_code(args),
         "mcp" => mcp::main(),
         _ => {
-            eprintln!("agent-offload run|digest|locate|mcp ... (or symlinks qrun, qdigest, qlocate, qwen-mcp)");
+            eprintln!("agent-offload run|ask-files|trace-code|mcp ... (or symlinks run-summary, ask-files, trace-code, offload-mcp)");
             2
         }
     };
@@ -268,26 +267,26 @@ mod tests {
     /// the check happens before touching files or the model server.
     #[test]
     fn bad_numbers_exit_2() {
-        assert_eq!(qdigest(v(&["--lines", "1.5", "q", "/nonexistent-qt/f"])), 2);
-        assert_eq!(qdigest(v(&["q", "/nonexistent-qt/f", "-n"])), 2);
+        assert_eq!(ask_files(v(&["--lines", "1.5", "q", "/nonexistent-qt/f"])), 2);
+        assert_eq!(ask_files(v(&["q", "/nonexistent-qt/f", "-n"])), 2);
         for n in ["ten", "1", "201"] {
-            assert_eq!(qlocate(v(&["--steps", n, "q"])), 2);
+            assert_eq!(trace_code(v(&["--steps", n, "q"])), 2);
         }
-        assert_eq!(qlocate(v(&["q", "--steps"])), 2);
-        assert_eq!(qlocate(v(&["q", "--root"])), 2);
+        assert_eq!(trace_code(v(&["q", "--steps"])), 2);
+        assert_eq!(trace_code(v(&["q", "--root"])), 2);
     }
 
     #[test]
     fn invalid_prefilter_is_a_usage_error() {
-        assert_eq!(qdigest(v(&["q", "-", "--prefilter"])), 2);
-        assert_eq!(qdigest(v(&["--prefilter", "(", "q", "-"])), 2);
-        assert_eq!(qdigest(v(&["--prefilter", "  ", "q", "-"])), 2);
+        assert_eq!(ask_files(v(&["q", "-", "--prefilter"])), 2);
+        assert_eq!(ask_files(v(&["--prefilter", "(", "q", "-"])), 2);
+        assert_eq!(ask_files(v(&["--prefilter", "  ", "q", "-"])), 2);
     }
 
-    /// A qlocate root that cannot be read gives exit code 2, like a qdigest path.
+    /// A trace-code root that cannot be read gives exit code 2, like an ask-files path.
     #[test]
-    fn qlocate_bad_root_exits_2() {
-        assert_eq!(qlocate(v(&["--root", "/nonexistent-qt-root", "where is x"])), 2);
+    fn trace_code_bad_root_exits_2() {
+        assert_eq!(trace_code(v(&["--root", "/nonexistent-qt-root", "where is x"])), 2);
     }
 
     /// A non-UTF-8 argument does not crash the program.

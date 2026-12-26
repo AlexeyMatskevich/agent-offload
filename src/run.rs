@@ -1,9 +1,10 @@
-//! qrun: run a command (tests, build, checks), wait for it to finish, save
-//! the full log and print a short summary. Qwen analyzes failures by default.
-//! qrun's exit code equals the command's exit code (124 means timeout).
+//! run-summary: run a command (tests, build, checks), wait for it to finish, save
+//! the full log and print a short summary. The local model analyzes failures by default.
+//! The exit code equals the command's exit code (124 means timeout).
 
 use crate::client::Error;
 use crate::digest::{FileRef, digest_run};
+use crate::names::{names, setting_os};
 use crate::privdir::{Private, open_in, private_in, tmp_root};
 use crate::util::{ErrLine, NewErrors, clip, say, slug, stamp, strip_ansi};
 use regex::{Regex, RegexSet};
@@ -23,28 +24,28 @@ mod retention;
 mod telemetry;
 mod watch;
 
-pub const USAGE: &str = "qrun [--tag NAME] [--question \"question\"] [--digest|--no-digest] [--timeout SEC] [--tail N] [--watch ID|--no-watch] [--progress-file FILE] -- command [args]
+const USAGE: &str = "{run} [--tag NAME] [--question \"question\"] [--digest|--no-digest] [--timeout SEC] [--tail N] [--watch ID|--no-watch] [--progress-file FILE] -- command [args]
 
 Saves the full log and prints the exit status, time, log size, test summary,
 first failure details and new error signatures compared with the previous run.
-Qwen analyzes failures automatically. --digest or --question (-q) requests
+The local model analyzes failures automatically. --digest or --question (-q) requests
 analysis even on success. --no-digest disables it even on failure. The last
 explicit --digest or --no-digest wins, including when a question is given.
 A single string after -- is run with bash -o pipefail -c.
 
 Watch long runs automatically. Use --watch ID for a fresh, known ID and
-bwait --qrun ID [--after N] [--max SEC] in a second shell sharing QRUN_DIR.
+bwait {wait} ID [--after N] [--max SEC] in a second shell sharing RUN_SUMMARY_DIR.
 An alert (76) leaves the command running. Only --timeout stops it.
 --no-watch disables monitoring. --no-digest also suppresses watch model calls.
 --progress-file FILE tracks result updates without reading the file. Automatic
 for cargo mutants (mutants.out/outcomes.json in the output directory).
-First check after QRUN_WATCH_AFTER=60 seconds, then every 30s for delayed
+First check after RUN_SUMMARY_WATCH_AFTER=60 seconds, then every 30s for delayed
 short jobs, 2m for medium jobs, 5m for hour-scale jobs (based on successful
-tag history and elapsed time). Set QRUN_WATCH_INTERVAL for a fixed period.
-QRUN_WATCH_LIMIT=600 seconds without observed progress forces an alert.
+tag history and elapsed time). Set RUN_SUMMARY_WATCH_INTERVAL for a fixed period.
+RUN_SUMMARY_WATCH_LIMIT=600 seconds without observed progress forces an alert.
 
-Logs: $QRUN_DIR (default $TMPDIR/qrun or /tmp/qrun)/<tag>/, plus last.log and prev.log.
-Keep up to ten logs per tag and 1 GiB across tags (QRUN_MAX_LOG_BYTES, 0 disables
+Logs: $RUN_SUMMARY_DIR (default $TMPDIR/{run} or /tmp/{run})/<tag>/, plus last.log and prev.log.
+Keep up to ten logs per tag and 1 GiB across tags (RUN_SUMMARY_MAX_LOG_BYTES, 0 disables
 the byte limit). Protect running jobs and always keep the current log in full.";
 
 /// Summary lines of known runners (node:test, vitest, jest, playwright, mocha, pytest, cargo, tsc).
@@ -341,11 +342,11 @@ pub fn main(argv: Vec<String>) -> i32 {
     let Args { tag, question, digest_override, timeout, tail, watch, progress, cmd } = match parse_args(&argv) {
         Ok(Some(a)) => a,
         Ok(None) => {
-            say(USAGE);
+            say(&names().fill(USAGE));
             return 0;
         }
         Err(e) => {
-            eprintln!("qrun: {e}\n{USAGE}");
+            eprintln!("{}: {e}\n{}", names().run, names().fill(USAGE));
             return 2;
         }
     };
@@ -363,14 +364,14 @@ pub fn main(argv: Vec<String>) -> i32 {
     let limit = match retention::limit() {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("qrun: {e}");
+            eprintln!("{}: {e}", names().run);
             return 2;
         }
     };
     let (root, dir) = match directories(&tag) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("qrun: {e}");
+            eprintln!("{}: {e}", names().run);
             return 2;
         }
     };
@@ -381,7 +382,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     let log = match retention::create(&root, &dir, &log_name) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("qrun: {}: {e}", log_path.display());
+            eprintln!("{}: {}: {e}", names().run, log_path.display());
             return 2;
         }
     };
@@ -392,7 +393,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => {
             let _ = dir.remove(&log_name);
-            eprintln!("qrun: {e}");
+            eprintln!("{}: {e}", names().run);
             return 2;
         }
     };
@@ -410,7 +411,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     let started = Instant::now();
     let (code, status_text, timed_out) = match command.spawn() {
         Err(e) => {
-            let _ = (&log).write_all(format!("qrun: failed to start: {e}\n").as_bytes());
+            let _ = (&log).write_all(format!("{}: failed to start: {e}\n", names().run).as_bytes());
             (127, "failed to start".to_string(), false)
         }
         Ok(mut child) => {
@@ -425,7 +426,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                     Ok(Some(s)) => break s,
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("qrun: {e}");
+                        eprintln!("{}: {e}", names().run);
                         if let Some(o) = observer {
                             o.finish(2);
                         }
@@ -441,7 +442,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 } else if let Some(o) = &mut observer
                     && let Err(e) = o.tick(started.elapsed().as_secs())
                 {
-                    eprintln!("qrun: monitoring stopped: {e}");
+                    eprintln!("{}: monitoring stopped: {e}", names().run);
                     observer = None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -471,7 +472,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     };
 
     let mut report = vec![
-        format!("qrun: {status_text} in {secs:.1} s · {} lines, {} KiB", result.lines, bytes / 1024),
+        format!("{}: {status_text} in {secs:.1} s · {} lines, {} KiB", names().run, result.lines, bytes / 1024),
         format!(
             "log: {}{}",
             log_path.display(),
@@ -496,14 +497,20 @@ pub fn main(argv: Vec<String>) -> i32 {
         match digest_run(q, file, &tag, &diagnostics) {
             Ok(o) => say(&format!("\n{}", o.text)),
             Err(Error::Blocked(_)) => say(&format!(
-                "\nQwen digest: this sandbox blocks the model server. For a digest call MCP qwen_digest with paths=[\"{}\"] and your question.",
+                "\nDigest: this sandbox blocks the model server. For a digest call MCP {} with paths=[\"{}\"] and your question.",
+                names().ask_tool,
                 log_path.display()
             )),
             Err(e @ (Error::Down(_) | Error::NotReady(_))) => {
-                say(&format!("\nQwen digest skipped: {e}"));
-                say(&format!("digest later: MCP qwen_digest with paths=[\"{}\"] or qdigest \"question\" {}", log_path.display(), log_path.display()));
+                say(&format!("\nDigest skipped: {e}"));
+                say(&format!(
+                    "digest later: MCP {} with paths=[\"{log}\"] or {} \"question\" {log}",
+                    names().ask_tool,
+                    names().ask,
+                    log = log_path.display()
+                ));
             }
-            Err(e) => say(&format!("\nQwen digest failed: {e}")),
+            Err(e) => say(&format!("\nDigest failed: {e}")),
         }
     }
     if timed_out { 124 } else { code }
@@ -537,14 +544,14 @@ fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
-/// Tag's log directory: <QRUN_DIR or $TMPDIR/qrun or /tmp/qrun>/<tag>, both levels private
+/// Tag's log directory: <RUN_SUMMARY_DIR or $TMPDIR/run-summary or /tmp/run-summary>/<tag>, both levels private
 /// (0700, owned by us, not a symlink), otherwise refuse with a hint.
 fn log_dir(tag: &str) -> Result<Private, String> {
     directories(tag).map(|(_, dir)| dir)
 }
 
 fn directories(tag: &str) -> Result<(Private, Private), String> {
-    let root = std::env::var_os("QRUN_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| tmp_root().join("qrun"));
+    let root = setting_os("RUN_SUMMARY_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| tmp_root().join(names().run));
     directories_at(&root, tag)
 }
 
@@ -554,12 +561,12 @@ fn log_dir_at(root: &Path, tag: &str) -> Result<Private, String> {
 }
 
 fn directories_at(root: &Path, tag: &str) -> Result<(Private, Private), String> {
-    let fix = "set TMPDIR (or QRUN_DIR) to a directory that only you can write, e.g. TMPDIR=$XDG_RUNTIME_DIR";
+    let fix = "set TMPDIR (or RUN_SUMMARY_DIR) to a directory that only you can write, e.g. TMPDIR=$XDG_RUNTIME_DIR";
     let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else {
         return Err(format!("bad log directory {}; {fix}", root.display()));
     };
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    // The parent ($TMPDIR itself or the directory from QRUN_DIR) is created the ordinary way:
+    // The parent ($TMPDIR itself or the directory from RUN_SUMMARY_DIR) is created the ordinary way:
     // the user chose it. Everything below goes through Dir.
     if !parent.is_dir() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -576,11 +583,11 @@ mod tests {
 
     #[test]
     fn log_dir_must_be_private() {
-        let base = std::env::temp_dir().join(format!("qt-qrun-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("qt-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real")).unwrap();
-        let d = log_dir_at(&base.join("qrun"), "tag").unwrap();
-        assert!(d.path.ends_with("qrun/tag"));
+        let d = log_dir_at(&base.join("logs"), "tag").unwrap();
+        assert!(d.path.ends_with("logs/tag"));
         // log directory is a symlink
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
         let e = log_dir_at(&base.join("link"), "tag").err().unwrap();
@@ -590,8 +597,8 @@ mod tests {
         let e = log_dir_at(&base.join("real"), "tag").err().unwrap();
         assert!(e.contains("writable by group or others") && e.contains("set TMPDIR"), "{e}");
         // tag directory inside is a symlink
-        std::os::unix::fs::symlink(base.join("real"), base.join("qrun/evil")).unwrap();
-        assert!(log_dir_at(&base.join("qrun"), "evil").is_err());
+        std::os::unix::fs::symlink(base.join("real"), base.join("logs/evil")).unwrap();
+        assert!(log_dir_at(&base.join("logs"), "evil").is_err());
         // directory owned by another user (if one exists nearby): refused
         if let Some(n) = ["tmp", "nix", "usr", "etc"].into_iter().find(|n| {
             std::fs::symlink_metadata(Path::new("/").join(n)).is_ok_and(|m| m.is_dir() && std::os::unix::fs::MetadataExt::uid(&m) != crate::paths::uid())
@@ -680,7 +687,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("qt-rot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let d = log_dir_at(&base.join("qrun"), "t").unwrap();
+        let d = log_dir_at(&base.join("logs"), "t").unwrap();
         let write = |name: &str, body: &[u8]| {
             let mut f = d.create_new(name).unwrap();
             f.write_all(body).unwrap();

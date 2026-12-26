@@ -1,4 +1,4 @@
-//! Temporary files (qrun logs, qdigest stdin) are written only to a private directory.
+//! Temporary files (run-summary logs, ask-files stdin) are written only to a private directory.
 //!
 //! The parent directory ($TMPDIR or /tmp) is opened as a cap_std::fs::Dir,
 //! everything else is relative to it, without following symlinks:
@@ -140,27 +140,27 @@ mod tests {
     #[test]
     fn creates_private_dir_and_files() {
         let base = scratch("ok");
-        let p = open_in(&base, "qrun", "fix").unwrap();
-        let md = std::fs::symlink_metadata(base.join("qrun")).unwrap();
+        let p = open_in(&base, "logs", "fix").unwrap();
+        let md = std::fs::symlink_metadata(base.join("logs")).unwrap();
         assert_eq!(std::os::unix::fs::MetadataExt::mode(&md) & 0o777, 0o700);
         let mut f = p.create_new("a.log").unwrap();
         io::Write::write_all(&mut f, b"hello\n").unwrap();
-        assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(base.join("qrun/a.log")).unwrap()) & 0o777, 0o600);
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(base.join("logs/a.log")).unwrap()) & 0o777, 0o600);
         // creating the same name again is an error, not an overwrite
         assert!(p.create_new("a.log").is_err());
         // a name taken by a symlink is not followed on either create or read
-        std::os::unix::fs::symlink("/etc/passwd", base.join("qrun/evil.log")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", base.join("logs/evil.log")).unwrap();
         assert!(p.create_new("evil.log").is_err());
         assert!(p.read("evil.log").is_err());
         p.rename("a.log", "b.log").unwrap();
         assert_eq!(p.read("b.log").unwrap(), b"hello\n");
         // nested tag directory
         let t = private_in(&p.dir, &p.path, "tag", "fix").unwrap();
-        assert!(t.path.ends_with("qrun/tag"));
+        assert!(t.path.ends_with("logs/tag"));
         // a 0755 directory (older versions) is tightened to 0700
-        std::fs::set_permissions(base.join("qrun"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        open_in(&base, "qrun", "fix").unwrap();
-        assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(base.join("qrun")).unwrap()) & 0o777, 0o700);
+        std::fs::set_permissions(base.join("logs"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        open_in(&base, "logs", "fix").unwrap();
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(base.join("logs")).unwrap()) & 0o777, 0o700);
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -170,8 +170,8 @@ mod tests {
         // directory symlink (like one planted in the shared /tmp)
         std::fs::create_dir(base.join("elsewhere")).unwrap();
         std::fs::set_permissions(base.join("elsewhere"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(base.join("elsewhere"), base.join("qrun")).unwrap();
-        let e = open_in(&base, "qrun", "set TMPDIR").err().unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), base.join("logs")).unwrap();
+        let e = open_in(&base, "logs", "set TMPDIR").err().unwrap();
         assert!(e.contains("not a private directory") && e.contains("set TMPDIR"), "{e}");
         // symlink to a file
         std::fs::write(base.join("target"), "x").unwrap();
