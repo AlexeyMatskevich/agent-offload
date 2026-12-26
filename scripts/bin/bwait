@@ -53,9 +53,10 @@ if [ -r /proc/self/stat ]; then
     case $1 in Z|X) return 1 ;; esac; echo "${20}"; }
 else
   # macOS. The agent's sandbox may block ps; then only the PID's existence is checked.
-  start_of() { local s; s=$(LC_ALL=C ps -o stat= -o lstart= -p "$1" 2>/dev/null)
+  # The date is five words. The state goes last: ps may leave it empty.
+  start_of() { local s; s=$(LC_ALL=C ps -o lstart= -o stat= -p "$1" 2>/dev/null)
     [ -n "$s" ] || { kill -0 "$1" 2>/dev/null && echo gone; return; }
-    set -- $s; case $1 in Z*) return 1 ;; esac; shift; local IFS=_; echo "$*"; }
+    set -- $s; case ${6:-} in Z*) return 1 ;; esac; local IFS=_; echo "${*:1:5}"; }
 fi
 DIR=${BWAIT_DIR:-${TMPDIR:-/tmp}/bwait}
 

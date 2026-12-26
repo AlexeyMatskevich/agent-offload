@@ -5,11 +5,12 @@ set -u
 B=${BIN:-$(cd "$(dirname "$0")/../bin" && pwd)}/bwait
 export BWAIT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bwait-test.XXXX")
 W=$BWAIT_DIR/w; mkdir -p "$W"
-pass=0 fail=0
+pass=0 fail=0 fails=
+failed() { fail=$((fail+1)); fails+="FAIL $1"$'\n'; echo "FAIL $1"; }
 expect() { # name expected_code actual_code output [regex on output]
   local ok=1 re=${5:-} nl=$'\n'; re=${re//\\n/$nl}; [ "$3" = "$2" ] || ok=0
   if [ -n "$re" ] && ! [[ $4 =~ $re ]]; then ok=0; fi
-  if [ $ok = 1 ]; then pass=$((pass+1)); echo "PASS $1 (rc=$3)"; else fail=$((fail+1)); echo "FAIL $1: expected rc=$2 and /${5:-}/, got rc=$3"; printf '%s\n' "$4" | sed 's/^/    /'; fi
+  if [ $ok = 1 ]; then pass=$((pass+1)); echo "PASS $1 (rc=$3)"; else failed "$1: expected rc=$2 and /${5:-}/, got rc=$3"$'\n'"$(printf '%s\n' "$4" | sed 's/^/    /')"; fi
 }
 
 # 1. start + waiting for a successful job: sleep and writing to the log
@@ -28,6 +29,11 @@ out=$("$B" long --max 30 --tail 1); expect max-again 0 $? "$out" 'DONE.*\nend$'
 # 4. foreign PID (not a child of bwait): code unknown
 ( sleep 3 ) & p=$!
 out=$("$B" --pid $p --max 30); expect pid 0 $? "$out" 'exit code unknown'
+wait $p
+# the state ps shows changes when the process becomes a session leader
+( sleep 1; exec setsid sleep 2 ) & p=$!
+out=$("$B" --pid $p --max 30); rc=$?; kill -0 $p 2>/dev/null && rc="$rc, process still alive"
+expect pid-setsid 0 "$rc" "$out" 'exit code unknown'
 wait $p
 
 # 5. .done file and --code-file with the text "exit 3"
@@ -48,8 +54,10 @@ kill $p 2>/dev/null; wait 2>/dev/null
 
 # 8. job killed before writing its code: 4
 "$B" start killed -- sleep 30 >/dev/null
-sleep 0.5
-read -r kp _ < "$BWAIT_DIR/killed.pid" && [[ $kp =~ ^[1-9][0-9]+$ ]] && kill -KILL -- "-$kp"   # only the test session created by setsid
+read -r kp _ < "$BWAIT_DIR/killed.pid" && [[ $kp =~ ^[1-9][0-9]+$ ]] && {
+  for _ in {1..100}; do kill -0 -- "-$kp" 2>/dev/null && break; sleep 0.1; done   # setsid may start slowly on a busy machine
+  kill -KILL -- "-$kp"   # only the test session created by setsid
+}
 out=$("$B" killed --max 30); expect vanished 4 $? "$out" 'vanished without an exit code'
 
 # 9. several jobs at once: one failed -> 1, a code for each
@@ -65,7 +73,7 @@ wait
 # 11. heartbeat (minimum lowered for the test only)
 "$B" start hb -- bash -c 'for i in 1 2 3 4 5; do echo "tick $i"; sleep 1; done' >/dev/null
 out=$(BWAIT_MIN_BEAT=2 "$B" hb --beat 2 --max 30 --tail 0); expect beat 0 $? "$out" 'bwait: running [0-9]+s · tick'
-n=0; while IFS= read -r x; do [[ $x == 'bwait: running'* ]] && n=$((n+1)); done <<< "$out"; [ "$n" -le 3 ] && { pass=$((pass+1)); echo "PASS beat-rate ($n lines in ~5 s)"; } || { fail=$((fail+1)); echo "FAIL beat-rate $n"; }
+n=0; while IFS= read -r x; do [[ $x == 'bwait: running'* ]] && n=$((n+1)); done <<< "$out"; [ "$n" -le 3 ] && { pass=$((pass+1)); echo "PASS beat-rate ($n lines in ~5 s)"; } || failed "beat-rate $n"
 
 # 12. --grep instead of the tail, truncation of long lines
 "$B" start g -- bash -c 'echo "ok 1 - a"; echo "not ok 2 - b"; printf "%0500d\n" 0; echo "# pass 1"; echo "# fail 1"' >/dev/null
@@ -133,4 +141,5 @@ expect watch 76 $? "$out" '^run-summary\n--wait\nunique-14\n--after\n2\n--max\n0
 out=$(PATH="$W:$PATH" "$B" --qrun unique-14)
 expect watch-old-name 76 $? "$out" '^qrun\n--wait\nunique-14$'
 
+printf "%s" "$fails"   # once more: a failed Nix build shows only the last lines
 echo "total: $pass PASS, $fail FAIL"; rm -rf "$BWAIT_DIR"; [ $fail -eq 0 ]

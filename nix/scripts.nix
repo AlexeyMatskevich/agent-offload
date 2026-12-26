@@ -14,7 +14,7 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "agent-offload-scripts";
-  version = "0.3.0";
+  version = "0.3.1";
 
   src = lib.fileset.toSource {
     root = ../scripts;
