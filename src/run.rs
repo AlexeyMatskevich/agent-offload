@@ -730,6 +730,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
         let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
         let gone = || {
+            if !cfg!(target_os = "linux") {
+                return rustix::process::test_kill_process(Pid::from_raw(pid.parse().unwrap()).unwrap()).is_err();
+            }
             std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z')))
         };
         let wait = Instant::now();

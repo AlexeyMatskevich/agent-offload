@@ -453,13 +453,13 @@ fn fallback_reason(idle: u64, stale: u64, repeats: u64) -> Option<&'static str> 
 fn report(reason: &str, now: u64, p: &Progress, stats: &Activity) -> String {
     let cpu = stats.cpu_pct.map_or_else(|| "?".into(), |v| format!("{v:.1}%"));
     let io = stats.io_bytes.map_or_else(|| "?".into(), |v| v.to_string());
+    let members = stats.members.map_or_else(|| "?".into(), |v| v.to_string());
     let mut report = format!(
         "{reason} · elapsed {now}s · log quiet {}s · last activity hint {}s ago · {} bytes\n\
-        visible group {} · CPU {cpu} · disk {io} bytes · counter {} · repeats {}",
+        visible group {members} · CPU {cpu} · disk {io} bytes · counter {} · repeats {}",
         now - p.output_at,
         now - p.advanced_at,
         p.bytes,
-        stats.members,
         p.counter().as_deref().unwrap_or("-"),
         p.repeats
     );

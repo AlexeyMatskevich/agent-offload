@@ -1,4 +1,5 @@
 //! Activity in the command's process group, as visible from this process's PID namespace.
+//! Read from /proc, so only Linux has it. Elsewhere every value is unknown.
 //! Never collect arguments, environment variables or process names.
 use std::collections::HashMap;
 use std::fs;
@@ -10,7 +11,7 @@ pub(super) struct Activity {
     pub(super) cpu_pct: Option<f64>,
     /// Storage read_bytes + write_bytes, excluding terminal and pipe traffic.
     pub(super) io_bytes: Option<u64>,
-    pub(super) members: usize,
+    pub(super) members: Option<usize>,
 }
 
 pub(super) struct Group {
@@ -38,7 +39,10 @@ impl Group {
         let current = snapshot(self.pgid);
         let now = Instant::now();
         let elapsed = now.duration_since(self.at).as_secs_f64();
-        let activity = changes(&self.previous, &current, elapsed * rustix::param::clock_ticks_per_second() as f64);
+        let mut activity = changes(&self.previous, &current, elapsed * rustix::param::clock_ticks_per_second() as f64);
+        if !cfg!(target_os = "linux") {
+            activity.members = None;
+        }
         self.at = now;
         self.previous = current;
         activity
@@ -46,8 +50,7 @@ impl Group {
 }
 
 fn changes(previous: &Snapshot, current: &Snapshot, elapsed_ticks: f64) -> Activity {
-    let members = current.len();
-    let mut activity = Activity { cpu_pct: None, io_bytes: None, members };
+    let mut activity = Activity { cpu_pct: None, io_bytes: None, members: Some(current.len()) };
     if previous.is_empty() || current.is_empty() || elapsed_ticks <= 0.0 {
         return activity;
     }
@@ -130,7 +133,7 @@ mod tests {
             ((7, 11), Counters { ticks: 50, io: Some(1) }),
         ]);
         let a = changes(&prev, &now, 100.0);
-        assert_eq!(a.members, 3);
+        assert_eq!(a.members, Some(3));
         assert_eq!(a.cpu_pct, Some(150.0));
         assert_eq!(a.io_bytes, Some(16));
     }

@@ -47,7 +47,7 @@ A `.md` paragraph is often one long line, and `rg -n`/`grep -n` print it whole.
 
 - Find processes with `find-process PATTERN` (by name: `find-process -x NAME`): it leaves out your own wrapper, cuts lines to 160 characters and folds child processes into a counter. Without find-process: `pgrep -A -af 'PATTERN' | cut -c1-160`.
 - Do not pipe `ps` or `pgrep` through `grep PATTERN` without `cut`: command lines of agent wrappers and `codex exec` are 2–5 thousand characters each.
-- To check that a process is alive: `pgrep -A -c -f 'PATTERN'`. Read one process's full command line on its own: `tr '\0' ' ' < /proc/PID/cmdline | cut -c1-500`.
+- To check that a process is alive: `find-process PATTERN` (exit code 1 means there is none). Read one process's full command line on its own: `ps -ww -o args= -p PID | cut -c1-500`.
 ```
 
 Optional, only if you run `codex exec` from Claude Code:
@@ -126,7 +126,7 @@ A `.md` paragraph is often one long line, and `rg -n`/`grep -n` print it whole.
 
 - Find processes with `find-process PATTERN` (by name: `find-process -x NAME`). Without find-process: `pgrep -A -af 'PATTERN' | cut -c1-160`.
 - Do not pipe `ps` or `pgrep` through `grep` without `cut`: command lines of agent wrappers and `codex exec` are 2–5 thousand characters each.
-- To check that a process is alive: `pgrep -A -c -f 'PATTERN'`.
+- To check that a process is alive: `find-process PATTERN` (exit code 1 means there is none).
 ````
 
 The "Waiting for long runs" and "exec output budget" sections for Codex assume

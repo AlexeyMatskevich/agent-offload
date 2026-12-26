@@ -99,7 +99,7 @@ echo "finished" > "$W/e.done"
 out=$("$B" --file "$W/e.done" --code-file "$W/e.done" --max 5); expect done-nocode 0 $? "$out" 'no exit code in [^:]*: "finished'
 # 15d. a zombie counts as finished
 if command -v perl >/dev/null; then
-  perl -e 'my $p=fork(); if(!$p){exit 0} sleep 6; waitpid($p,0)' & pp=$!; sleep 1; z=$(cat /proc/$pp/task/$pp/children); z=${z%% *}
+  perl -e 'my $p=fork(); if(!$p){exit 0} print $p; close STDOUT; sleep 6; waitpid($p,0)' > "$W/z" & pp=$!; sleep 1; z=$(cat "$W/z")
   out=$("$B" --pid "$z" --max 4 --tail 0); expect zombie 0 $? "$out" 'DONE'; wait $pp
 fi
 # 15e. path with spaces and Cyrillic, last line without a trailing newline

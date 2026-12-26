@@ -300,7 +300,9 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
         Ok(r) => r,
         Err(e) if e.kind() == ErrorKind::Interrupted => return Err(cancelled_err()),
         Err(e) => {
-            let refused = matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable);
+            // The macOS sandbox denies a direct connection, the Linux one has nothing listening inside it.
+            let denied = e.kind() == ErrorKind::PermissionDenied;
+            let refused = denied || matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable);
             let proxy = local_proxy(std::env::var("HTTP_PROXY").or_else(|_| std::env::var("http_proxy")).ok());
             match (refused, proxy) {
                 (true, Ok(Some(p))) => {
@@ -313,7 +315,10 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                     let r = match exchange((&p.host, p.port), &req) {
                         Ok(r) => r,
                         Err(e2) if e2.kind() == ErrorKind::Interrupted => return Err(cancelled_err()),
-                        Err(e2) => return Err(Error::Down(format!("{e}; via proxy: {e2}"))),
+                        Err(e2) => {
+                            let why = format!("{e}; via proxy: {e2}");
+                            return Err(if denied { Error::Blocked(why) } else { Error::Down(why) });
+                        }
                     };
                     if r.status == 403 || r.status == 407 {
                         return Err(Error::Blocked(format!(
@@ -323,7 +328,7 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                     }
                     r
                 }
-                (true, Err(host)) => {
+                (true, Err(host)) if !denied => {
                     return Err(Error::Down(format!("{e}; HTTP_PROXY ({host}) is not on this machine, so it is not used for the model server")));
                 }
                 _ if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
@@ -333,7 +338,7 @@ fn request(method: &str, path: &str, body: Option<&str>, headers: &[(String, Str
                         timeout().as_secs()
                     )));
                 }
-                _ if e.kind() == ErrorKind::PermissionDenied => return Err(Error::Blocked(e.to_string())),
+                _ if denied => return Err(Error::Blocked(e.to_string())),
                 _ => return Err(Error::Down(e.to_string())),
             }
         }

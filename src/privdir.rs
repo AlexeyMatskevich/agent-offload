@@ -11,13 +11,11 @@
 //! - rotation is a rename within the same Dir.
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, File, MetadataExt, OpenOptions, OpenOptionsExt};
+use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, File, MetadataExt, OpenOptions, OpenOptionsExt, Permissions};
+use rustix::fs::OFlags;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-
-const O_NONBLOCK: i32 = 0o4000;
 
 pub struct Private {
     pub dir: Dir,
@@ -61,9 +59,9 @@ pub fn private_in(parent: &Dir, parent_path: &Path, name: &str, fix: &str) -> Re
     }
     if mode & 0o077 != 0 {
         // Our directory, nobody else could have written to it: remove read access for
-        // others. chmod goes through /proc/self/fd of the open descriptor, that is,
-        // exactly to this inode, not to a path that could have been swapped.
-        std::fs::set_permissions(format!("/proc/self/fd/{}", dir.as_raw_fd()), std::fs::Permissions::from_mode(0o700))
+        // others. chmod goes through the open directory, that is, exactly to this inode,
+        // not to a path that could have been swapped.
+        dir.set_permissions(".", Permissions::from_std(std::fs::Permissions::from_mode(0o700)))
             .map_err(|e| format!("cannot chmod 700 {}: {e}; {fix}", path.display()))?;
         let m2 = dir.dir_metadata().map_err(|e| format!("{}: {e}", path.display()))?.mode() & 0o7777;
         if m2 & 0o077 != 0 {
@@ -81,7 +79,7 @@ impl Private {
 
     /// Opens a regular file of the directory for reading without following symlinks.
     pub fn open_read(&self, name: &str) -> io::Result<std::fs::File> {
-        let f = self.dir.open_with(name, OpenOptions::new().read(true).follow(FollowSymlinks::No).custom_flags(O_NONBLOCK))?;
+        let f = self.dir.open_with(name, OpenOptions::new().read(true).follow(FollowSymlinks::No).custom_flags(OFlags::NONBLOCK.bits() as i32))?;
         if !f.metadata()?.is_file() {
             return Err(io::Error::other("not a regular file"));
         }

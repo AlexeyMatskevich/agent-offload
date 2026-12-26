@@ -7,7 +7,7 @@
 #   offload-mcp - ask-files and trace-code as an MCP server (stdio) for Claude Code and Codex
 rustPlatform.buildRustPackage {
   pname = "agent-offload";
-  version = "0.4.0";
+  version = "0.5.0";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -36,6 +36,6 @@ rustPlatform.buildRustPackage {
     description = "Offload log digests and code search from coding agents to a local model (MCP server + CLI)";
     license = lib.licenses.mit;
     mainProgram = "agent-offload";
-    platforms = lib.platforms.linux;
+    platforms = lib.platforms.linux ++ [ "aarch64-darwin" ];
   };
 }

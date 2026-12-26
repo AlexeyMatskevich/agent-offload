@@ -1,4 +1,4 @@
-{ lib, stdenvNoCC, makeWrapper, bash, nodejs_24, gawk, ripgrep, git, procps, coreutils, gnugrep, gnused, findutils, util-linux, diffutils, glibc }:
+{ lib, stdenvNoCC, makeWrapper, bash, nodejs_24, gawk, ripgrep, git, procps, coreutils, gnugrep, gnused, findutils, util-linux, diffutils, iconv }:
 
 # Small non-LLM helpers for coding agents (Claude Code, Codex) that keep tool output short.
 #   bwait            - blocking wait for a run started elsewhere (.done file, log line, PID) with a summary
@@ -14,7 +14,7 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "agent-offload-scripts";
-  version = "0.2.0";
+  version = "0.3.0";
 
   src = lib.fileset.toSource {
     root = ../scripts;
@@ -23,7 +23,7 @@ stdenvNoCC.mkDerivation {
 
   nativeBuildInputs = [ makeWrapper ];
   buildInputs = [ bash nodejs_24 gawk ];
-  nativeInstallCheckInputs = [ bash nodejs_24 ripgrep coreutils procps util-linux glibc.bin ];  # glibc.bin: iconv in the rgs test
+  nativeInstallCheckInputs = [ bash nodejs_24 ripgrep coreutils procps util-linux iconv ];  # iconv: the rgs test
 
   dontConfigure = true;
   dontBuild = true;
@@ -57,6 +57,6 @@ stdenvNoCC.mkDerivation {
 
   meta = {
     description = "Small non-LLM helpers that keep agent tool output short";
-    platforms = lib.platforms.linux;
+    platforms = lib.platforms.linux ++ [ "aarch64-darwin" ];
   };
 }

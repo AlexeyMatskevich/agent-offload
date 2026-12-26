@@ -47,9 +47,16 @@ case "${1:-}" in
     exec "$runner" --wait "$@" ;;
 esac
 
-# Process starttime from /proc/PID/stat; a zombie counts as finished.
-start_of() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s
-  case $1 in Z|X) return 1 ;; esac; echo "${20}"; }
+# Process start time; a zombie counts as finished.
+if [ -r /proc/self/stat ]; then
+  start_of() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s
+    case $1 in Z|X) return 1 ;; esac; echo "${20}"; }
+else
+  # macOS. The agent's sandbox may block ps; then only the PID's existence is checked.
+  start_of() { local s; s=$(LC_ALL=C ps -o stat= -o lstart= -p "$1" 2>/dev/null)
+    [ -n "$s" ] || { kill -0 "$1" 2>/dev/null && echo gone; return; }
+    set -- $s; case $1 in Z*) return 1 ;; esac; shift; local IFS=_; echo "$*"; }
+fi
 DIR=${BWAIT_DIR:-${TMPDIR:-/tmp}/bwait}
 
 # ---------- start ----------

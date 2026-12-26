@@ -161,7 +161,9 @@ baseline, an assessment or an alert, tracking CPU and I/O across visible
 members of the command's Linux process group. The local model gets the program's
 basename, historical duration, group and progress statistics and up to 12
 clipped, sanitized log lines. It can compare these with two previous
-observations, each retaining statistics and at most two log lines. The first
+observations, each retaining statistics and at most two log lines. On macOS CPU,
+I/O and group size are reported as unknown, so only the log, the results file
+and the clock count. The first
 request uses samples from startup and midway through the initial interval
 when available. Each background
 `WAKE` or `WAIT` decision has a 20 s timeout. New output cannot cancel a
@@ -377,7 +379,8 @@ The flake exports `packages.<system>.agent-offload` (the binary plus the
 `run-summary`, `ask-files`, `trace-code`, `offload-mcp` symlinks; ripgrep's path is baked in),
 `packages.<system>.agent-offload-scripts` (the [helper scripts](#helper-scripts),
 wrapped with their runtime dependencies) and `overlays.default` (both packages,
-built with your own nixpkgs). Systems: `x86_64-linux`, `aarch64-linux`.
+built with your own nixpkgs). Systems: `x86_64-linux`, `aarch64-linux`,
+`aarch64-darwin`.
 
 ```sh
 # try it
@@ -419,8 +422,9 @@ for n in run-summary ask-files trace-code offload-mcp; do ln -sf agent-offload "
 The helper scripts are plain files: copy `scripts/bin/*` to a directory on your
 `PATH`. They need bash, coreutils (8.30 or later, for `env -S`), awk (gawk),
 grep, sed, diffutils (`refdigest-check --diff`), procps-ng 4 or later
-(`pgrep -A`), util-linux (`setsid`), git, ripgrep and Node.js (the Nix package
-uses Node.js 24).
+(`pgrep -A`; macOS has its own `pgrep`), util-linux (`setsid`), git, ripgrep and
+Node.js (the Nix package uses Node.js 24). On macOS install the Nix package or
+the GNU versions of these tools and bash 4 or later: the system ones are not enough.
 
 ## Setup for Claude Code
 
@@ -546,7 +550,7 @@ All are optional.
 | `RUN_SUMMARY_WATCH_INTERVAL` | adaptive | Set a fixed number of seconds between assessments to override the 30, 120 or 300 second interval. |
 | `RUN_SUMMARY_WATCH_LIMIT` | `600` | Seconds without observed progress before a mandatory alert. |
 | `TMPDIR` | `/tmp` | Parent of the private `run-summary` and `ask-files` directories. |
-| `HTTP_PROXY` / `http_proxy` | unset | Used only when the direct connection to the model server is refused or unreachable, and only if the proxy is on this machine (sandbox proxies). A remote proxy is never used. |
+| `HTTP_PROXY` / `http_proxy` | unset | Used only when the direct connection to the model server is refused, unreachable or denied by a sandbox, and only if the proxy is on this machine (sandbox proxies). A remote proxy is never used. |
 
 ### Allowed roots
 
@@ -588,13 +592,13 @@ restricts itself:
   Builds and tests stay in the agent's own sandbox.
 - **Beneath-root resolution.** Each root is opened once as a directory
   (`cap-std`); every file is opened relative to its root, and the kernel
-  (`openat2` with `RESOLVE_BENEATH`) refuses to leave the root through `..` or
-  symlinks. A symlink into another allowed root works: the path is resolved
+  (`openat2` with `RESOLVE_BENEATH`; on macOS `cap-std` itself, one path component
+  at a time) refuses to leave the root through `..` or symlinks. A symlink into another allowed root works: the path is resolved
   first and opened inside the root it lands in. A root itself must not be a
   symlink.
 - **Check what was opened.** The file type is checked before opening, without
   following links, so FIFOs, sockets and devices are never opened. After
-  opening, the descriptor's real path (`/proc/self/fd`) is checked again, so a
+  opening, the descriptor's real path (`/proc/self/fd`, on macOS `F_GETPATH`) is checked again, so a
   link swapped in after the check (for example, to `.git/config`) is refused.
 - **Deny lists** (case-insensitive): `.git/`, `.ssh/`, `.gnupg/`, `.aws/`,
   `.kube/`, `.docker/`, `secrets/`, `.env`/`*.env`/`.envrc` (but not
@@ -654,8 +658,8 @@ is in its header comment.
 
 ## Limitations
 
-- Linux only (`/proc/self/fd`, `openat2`); the Nix packages are built for
-  `x86_64-linux` and `aarch64-linux`.
+- Linux and macOS on Apple silicon. On macOS `run-summary --watch` does not see
+  the CPU and disk activity of the command.
 - The client speaks plain HTTP/1.1 to `http://` URLs only: no TLS and no API
   key. It is meant for a server on localhost.
 - Requests carry `reasoning_effort` and an `x-session-id` header (used by
@@ -677,6 +681,24 @@ Any local OpenAI-compatible chat-completions server should do. agent-offload
 defaults to `http://127.0.0.1:8090`; set `OFFLOAD_URL` to wherever your server
 listens. With llama.cpp, start `llama-server` with a model that supports tool
 calling and set `OFFLOAD_URL=http://127.0.0.1:8080` (its default port).
+
+### Server on another machine
+
+The agents, the projects and `offload-mcp` stay on one machine, and an SSH tunnel
+brings the model server's port to it. `OFFLOAD_URL` keeps its default:
+
+```sh
+ssh -S none -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:8090:127.0.0.1:8090 user@server
+```
+
+`-S none` opens a connection of its own: a shared one (`ControlMaster`) keeps the
+forwarding rules it was opened with. The server keeps listening on its own
+localhost only. To let a key do nothing but this, start its line in the server's
+`authorized_keys` with:
+
+```
+restrict,port-forwarding,permitopen="127.0.0.1:8090"
+```
 
 ## Development
 

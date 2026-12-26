@@ -31,7 +31,7 @@ static MASKS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"\b\d\d:\d\d:\d\d(\.\d+)?\b", "<t>"),
         (r"(?i)\b0x[0-9a-f]+\b", "<hex>"),
         (r"(?i)\b[0-9a-f]{7,40}\b", "<sha>"),
-        (r#"/tmp/[^\s'"]+"#, "<tmp>"),
+        (r#"(/private)?/(tmp|var/folders)/[^\s'"]+"#, "<tmp>"),
         (r"\d+(\.\d+)?\s?(ms|s|m|сек|мс)\b", "<dur>"),
         (r"\d+", "N"),
     ]

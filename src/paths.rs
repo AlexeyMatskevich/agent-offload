@@ -2,14 +2,15 @@
 //! with the user's permissions, so it restricts reads itself:
 //! - only allowed roots. Each root is opened once as a
 //!   cap_std::fs::Dir (the only place with "ambient" authority), and a file
-//!   is opened relative to its root: the kernel (openat2 RESOLVE_BENEATH)
-//!   does not allow escaping the root via .. or via symlinks. A symlink into another
+//!   is opened relative to its root: the kernel (openat2 RESOLVE_BENEATH on Linux)
+//!   or cap_std, component by component (macOS), does not allow escaping the root
+//!   via .. or via symlinks. A symlink into another
 //!   allowed root (result -> /nix/store/...) works: the path is resolved first
 //!   and then opened inside the root where it actually lives;
 //! - the type is checked before opening and without following symlinks: FIFOs and devices
 //!   are never opened;
-//! - after opening, the descriptor's path (/proc/self/fd) is checked again:
-//!   the kernel guarantees "inside the root" but not "the same file" - a symlink inside
+//! - after opening, the descriptor's path (/proc/self/fd, F_GETPATH on macOS) is checked again:
+//!   the open guarantees "inside the root" but not "the same file" - a symlink inside
 //!   the root could be swapped for .git/config between the check and the open;
 //! - no keys, secrets, agent configs or .git;
 //! - token-like values are masked before the model sees the text.
@@ -18,18 +19,21 @@ use crate::names::{LOG_DIRS, STDIN_DIRS, setting_from};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, MetadataExt as CapMetadataExt, OpenOptions, OpenOptionsExt as CapOpenOptionsExt};
 use regex::Regex;
+use rustix::fs::OFlags;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-const O_NONBLOCK: i32 = 0o4000; // in case of a race: a FIFO will not hang the server
-const O_NOCTTY: i32 = 0o400;
+/// NONBLOCK in case of a race: a FIFO will not hang the server.
+const OPEN_FLAGS: i32 = OFlags::NONBLOCK.union(OFlags::NOCTTY).bits() as i32;
+
+/// /tmp without symlinks: /private/tmp on macOS.
+static TMP: LazyLock<PathBuf> = LazyLock::new(|| canon(Path::new("/tmp")));
 
 pub fn uid() -> u32 {
-    std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX)
+    rustix::process::geteuid().as_raw()
 }
 
 /// Allowed roots and a note about them (why the launch directory was not used).
@@ -90,7 +94,7 @@ fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf
         Some(raw) => paths.extend(list(raw)),
         None => {
             let home = var("HOME").map(|h| canon(Path::new(&h)));
-            let claude_tmp = PathBuf::from(format!("/tmp/claude-{}", uid()));
+            let claude_tmp = TMP.join(format!("claude-{}", uid()));
             let how = "set OFFLOAD_ROOTS to your project directories";
             match (cwd.map(|d| canon(&d)), home) {
                 (Err(e), _) => note = Some(format!("no working directory ({e}); {how}")),
@@ -106,7 +110,7 @@ fn roots_from(env: &dyn Fn(&str) -> Option<String>, cwd: std::io::Result<PathBuf
             if std::fs::symlink_metadata(&claude_tmp).is_ok_and(|m| m.is_dir() && m.uid() == uid()) {
                 paths.push(claude_tmp);
             }
-            paths.extend(LOG_DIRS.map(|d| canon(&Path::new("/tmp").join(d))));
+            paths.extend(LOG_DIRS.map(|d| canon(&TMP.join(d))));
         }
     }
     match var("RUN_SUMMARY_DIR") {
@@ -226,7 +230,7 @@ const TMP_HARDLINK: &str = "file in /tmp has other hard links";
 /// link cannot be told apart from the original file by path: a regular file with nlink > 1 in /tmp
 /// is not read. Outside /tmp hard links are common (pnpm, /nix/store optimisation).
 fn tmp_reject(real: &Path, uid_of: u32, is_file: bool, nlink: u64) -> Option<&'static str> {
-    if !real.starts_with("/tmp") {
+    if !real.starts_with(&*TMP) {
         None
     } else if uid_of != uid() {
         Some(TMP_FOREIGN)
@@ -317,7 +321,7 @@ impl Roots {
         let opened = if md.is_dir() {
             if rel == Path::new(".") { root.try_clone() } else { root.open_dir_nofollow(rel) }.map(Dir::into_std_file)
         } else {
-            root.open_with(rel, OpenOptions::new().read(true).follow(FollowSymlinks::No).custom_flags(O_NONBLOCK | O_NOCTTY))
+            root.open_with(rel, OpenOptions::new().read(true).follow(FollowSymlinks::No).custom_flags(OPEN_FLAGS))
                 .map(cap_std::fs::File::into_std)
         };
         let f = opened.map_err(|_| nope())?;
@@ -361,7 +365,17 @@ pub enum Kind {
 }
 
 /// Real path of an open descriptor.
+#[cfg(target_vendor = "apple")]
 fn fd_path(f: &File) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStringExt;
+    let path = rustix::fs::getpath(f).map_err(|e| e.to_string())?;
+    Ok(std::ffi::OsString::from_vec(path.into_bytes()).into())
+}
+
+/// Real path of an open descriptor.
+#[cfg(not(target_vendor = "apple"))]
+fn fd_path(f: &File) -> Result<PathBuf, String> {
+    use std::os::unix::io::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|e| e.to_string())
 }
 
@@ -656,7 +670,7 @@ mod tests {
     #[test]
     fn hardlink_in_tmp_is_refused() {
         let fx = fixture("hardlink");
-        if !fx.a.starts_with("/tmp") {
+        if !fx.a.starts_with(&*TMP) {
             eprintln!("temp dir is not under /tmp, test skipped");
             return;
         }
@@ -814,7 +828,7 @@ mod tests {
         // the real /tmp
         if std::fs::metadata("/tmp").is_ok_and(|m| m.mode() & 0o1000 != 0) {
             let c = roots_from(&get, Ok(PathBuf::from("/tmp")), &tmp);
-            assert!(!c.paths.contains(&PathBuf::from("/tmp")), "{:?}", c.paths);
+            assert!(!c.paths.contains(&TMP), "{:?}", c.paths);
         }
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&base).ok();
